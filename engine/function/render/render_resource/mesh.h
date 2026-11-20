@@ -1,6 +1,6 @@
 #pragma once
 
-#include "engine/core/math/math.h"
+#include "engine/core/reflect/math_reflect.h"
 #include "engine/function/render/data/render_structs.h"
 #include "engine/function/render/render_resource/buffer.h"
 #include "engine/function/asset/asset.h"
@@ -122,13 +122,7 @@ public:
     void serialize(Archive& ar) {
         ar(cereal::base_class<Asset>(this));
         ar(cereal::make_nvp("name", name_));
-        ar(cereal::make_nvp("position", position_));
-        ar(cereal::make_nvp("normal", normal_));
-        ar(cereal::make_nvp("tangent", tangent_));
-        ar(cereal::make_nvp("tex_coord", tex_coord_));
-        ar(cereal::make_nvp("color", color_));
-        ar(cereal::make_nvp("bone_index", bone_index_));
-        ar(cereal::make_nvp("bone_weight", bone_weight_));
+        serialize_vertices(ar);
         // Mesh archives use the original index order. Convert at the archive
         // boundary so existing assets and counter-clockwise draws both work.
         if constexpr (Archive::is_loading::value) {
@@ -145,6 +139,50 @@ public:
     }
 
 private:
+    template<class Archive, class T>
+    static void serialize_vertex_array(Archive& ar, std::vector<T>& values) {
+        static_assert(std::is_trivially_copyable_v<T>);
+        auto count = static_cast<cereal::size_type>(values.size());
+        ar(count);
+        if constexpr (Archive::is_loading::value) values.resize(static_cast<size_t>(count));
+        if (!values.empty()) ar(cereal::binary_data(values.data(), values.size() * sizeof(T)));
+    }
+
+    template<class Archive>
+    void serialize_vertices(Archive& ar) {
+        if constexpr (std::is_same_v<Archive, cereal::BinaryInputArchive> ||
+            std::is_same_v<Archive, cereal::BinaryOutputArchive>) {
+            constexpr cereal::size_type raw_vertex_arrays = UINT64_MAX;
+            auto marker = raw_vertex_arrays;
+            ar(marker);
+            if constexpr (Archive::is_loading::value) {
+                if (marker != raw_vertex_arrays) {
+                    // Legacy binary meshes put the position count here, followed by compact text vectors.
+                    Utils::load_compact_vector_elements(ar, position_, 3, marker);
+                    ar(normal_, tangent_, tex_coord_, color_, bone_index_, bone_weight_);
+                    return;
+                }
+            }
+            static_assert(sizeof(Vec2) == 2 * sizeof(float) && sizeof(Vec3) == 3 * sizeof(float) &&
+                sizeof(Vec4) == 4 * sizeof(float) && sizeof(IVec4) == 4 * sizeof(int));
+            serialize_vertex_array(ar, position_);
+            serialize_vertex_array(ar, normal_);
+            serialize_vertex_array(ar, tangent_);
+            serialize_vertex_array(ar, tex_coord_);
+            serialize_vertex_array(ar, color_);
+            serialize_vertex_array(ar, bone_index_);
+            serialize_vertex_array(ar, bone_weight_);
+        } else {
+            ar(cereal::make_nvp("position", position_));
+            ar(cereal::make_nvp("normal", normal_));
+            ar(cereal::make_nvp("tangent", tangent_));
+            ar(cereal::make_nvp("tex_coord", tex_coord_));
+            ar(cereal::make_nvp("color", color_));
+            ar(cereal::make_nvp("bone_index", bone_index_));
+            ar(cereal::make_nvp("bone_weight", bone_weight_));
+        }
+    }
+
     // CPU data
     std::string name_;
     std::vector<Vec3> position_;

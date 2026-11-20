@@ -20,6 +20,7 @@ public:
     }
 
     explicit ThreadPool(size_t thread_count);
+    size_t worker_count() const { return workers_.size(); }
     
     ~ThreadPool() {
         {

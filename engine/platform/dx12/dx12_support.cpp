@@ -1,4 +1,5 @@
 #include "platform_rhi.h"
+#include "engine/function/render/render_resource/shader_utils.h"
 #include "engine/core/window/window.h"
 #include <imgui.h>
 #include <imgui_impl_dx12.h>
@@ -149,22 +150,7 @@ void DX12Backend::create_mipmap_pipelines() {
     ComPtr<ID3DBlob> blob, errors;
     if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors))) return;
     if (FAILED(device_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&mipmap_root_sig_)))) return;
-    const char* source = R"(
-        Texture2DArray<float4> input_tex : register(t0);
-        RWTexture2DArray<float4> output_tex : register(u0);
-        SamplerState linear_sampler : register(s0);
-        cbuffer MipParams : register(b0) { uint encode_srgb; };
-        [numthreads(8, 8, 1)]
-        void main(uint3 id : SV_DispatchThreadID) {
-            uint width, height, layers;
-            output_tex.GetDimensions(width, height, layers);
-            if (id.x >= width || id.y >= height || id.z >= layers) return;
-            float2 uv = (float2(id.xy) + 0.5) / float2(width, height);
-            float4 color = input_tex.SampleLevel(linear_sampler, float3(uv, id.z), 0);
-            if (encode_srgb) color.rgb = lerp(12.92 * color.rgb, 1.055 * pow(max(color.rgb, 0.0), 1.0/2.4) - 0.055, step(0.0031308, color.rgb));
-            output_tex[id] = color;
-        })";
-    auto code = compile_shader(source, "main", "cs_5_0");
+    auto code = render::ShaderUtils::load_builtin_shader("generate_mipmaps", "main");
     if (code.empty()) return;
     D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline = {}; pipeline.pRootSignature = mipmap_root_sig_.Get(); pipeline.CS = {code.data(), code.size()};
     if (FAILED(device_->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&mipmap_pso_array_)))) return;

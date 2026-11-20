@@ -22,9 +22,11 @@ CPU/GPU 时间线支持鼠标滚轮以指针位置为中心缩放、拖动或 Sh
 
 `--profile-probes` 额外细测第 30 帧的 TextureView 创建、Descriptor 快照和绑定刷新，默认运行 40 帧。GPU Pipeline Statistics 随普通 Profile 自动逐帧采集，不依赖此开关或帧数达到 30。加载阶段会记录依赖扫描、资源读取/反序列化、等待及初始化。细测带来额外采集开销，稳态比较应排除第 30 帧。长帧采样应关闭 `--profile-probes`，逐绘制事件可能提前用尽 CPU 事件缓冲区；始终检查 `dropped_cpu_events`。加载调查见 [sun_temple_profile_investigation.md](sun_temple_profile_investigation.md)，后续 GPU 调查见 [GPU Profile 记录](../doc/optimization/gpu_profile/README.md)。
 
-Sun Temple 标记 `EngineInit`、`LoadScene`、`FirstFrameReady`。首帧时间从开始加载场景计到首帧 GPU 完成并 Present 返回；只在首帧里程碑等待一次，不给后续每帧增加等待。`LoadScene` 是加载调用的墙钟时间，可能包含同步上传；其后显式 flush 剩余上传，再采集 `SceneLoaded`。不把重叠的阶段相加当总时间。
+Sun Temple 的 `StartupToFirstFrame` 从引擎初始化开始计到首帧 GPU 完成且 Present 返回，包含 `EngineInit`、`AssetIndex` 和 `LoadScene`。`FirstFrameReady` 从场景加载开始计到同一个首帧里程碑。首帧只等待一次，后续帧保持异步。`LoadScene` 是加载调用的墙钟时间，可能包含同步上传。其后显式 flush 剩余上传，再采集 `SceneLoaded`。比较端到端时间时直接使用 `StartupToFirstFrame`。
 
 `DX12ImmediateSubmit` 记录有命令时的 immediate 提交，空的 `submit_pending()` 调用不计入。`DX12SubmissionSlotWait` 记录复用临时资源区间时遇到未完成 fence 的等待。比较上传批次时，在 `LoadScene` 的 operation 中查看提交次数和等待耗时。
+
+`DX12UploadPageCreate` 记录新建并映射 staging 页或大块独立 staging 的耗时。现有页的切片分配和空闲页复用不会产生该事件。内存快照按整个原生页计算 Upload 容量。
 
 报告记录构建模式、Bloom、分辨率、线程模式、来源路径和实际加载方式。首次导入与原生资源加载必须分开比较；OS 文件缓存不由工具清理。Debug 结果可用于定位阶段，性能比较应固定构建与运行配置。
 

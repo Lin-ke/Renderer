@@ -3,6 +3,7 @@
 #include "test/test_utils.h"
 #include "engine/function/asset/asset_manager.h"
 #include "engine/function/render/render_resource/image_decode.h"
+#include "engine/function/render/render_resource/material.h"
 #include "engine/function/render/render_resource/model_importer.h"
 #include "engine/main/engine_context.h"
 #include "engine/function/framework/scene.h"
@@ -45,6 +46,12 @@ TEST_CASE("DDS decoding preserves BC1 color and BC5 channels", "[render_resource
     auto* assets = EngineContext::asset();
     const std::string asset_path = "/Game/dds_roundtrip.binasset";
     assets->save_asset(texture, asset_path);
+    const std::string material_path = "/Game/dds_roundtrip_material.binasset";
+    auto material = std::make_shared<PBRMaterial>();
+    material->set_diffuse_texture(texture);
+    assets->save_asset(material, material_path);
+    assets->unload_asset(material->get_uid());
+    material.reset();
     const auto stored_path = assets->get_physical_path(asset_path);
     REQUIRE(stored_path);
     {
@@ -56,7 +63,14 @@ TEST_CASE("DDS decoding preserves BC1 color and BC5 channels", "[render_resource
     assets->unload_asset(texture->get_uid());
     texture.reset();
     std::filesystem::remove(source_path);
-    texture = assets->load_asset<Texture>(asset_path);
+    SECTION("Direct loading decodes BC blocks on demand") {
+        texture = assets->load_asset<Texture>(asset_path);
+    }
+    SECTION("Material dependency loading can prepare BC blocks on a worker") {
+        auto loaded = assets->load_asset<PBRMaterial>(material_path);
+        REQUIRE(loaded);
+        texture = loaded->get_diffuse_texture();
+    }
     REQUIRE(texture);
     REQUIRE(texture->texture_);
     CHECK(texture->texture_->get_info().format == FORMAT_BC1_SRGB);

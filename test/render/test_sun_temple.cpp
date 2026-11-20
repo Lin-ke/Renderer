@@ -12,6 +12,13 @@ TEST_CASE("Sun Temple imports materials and renders from native assets", "[.][su
     const std::string scene_path = "/Game/sun_temple_import_test/scene.asset";
     auto scene = sun_temple::import_scene(source_dir, scene_path);
     REQUIRE(scene);
+    const auto skyboxes = scene->get_components<SkyboxComponent>();
+    REQUIRE(skyboxes.size() == 1);
+    const auto skybox = skyboxes.front()->get_material();
+    REQUIRE(skybox);
+    const auto baked_cube = skybox->get_cube_texture();
+    REQUIRE(baked_cube);
+    CHECK_FALSE(skybox->get_panorama_texture());
     auto renderers = scene->get_components<MeshRendererComponent>();
     REQUIRE(renderers.size() > 1);
     std::unordered_set<Material*> materials;
@@ -65,6 +72,12 @@ TEST_CASE("Sun Temple imports materials and renders from native assets", "[.][su
     std::vector<uint8_t> pixels;
     REQUIRE(test_utils::RenderTestApp::run(config, pixels));
     REQUIRE_FALSE(pixels.empty());
+    auto loaded_skybox = assets->load_asset<SkyboxMaterial>(skybox->get_uid());
+    REQUIRE(loaded_skybox);
+    CHECK_FALSE(loaded_skybox->get_panorama_texture());
+    CHECK(loaded_skybox->is_cube_texture_ready());
+    REQUIRE(loaded_skybox->get_cube_texture());
+    CHECK(loaded_skybox->get_cube_texture()->get_uid() == baked_cube->get_uid());
     auto brightness = test_utils::calculate_average_brightness(pixels);
     CHECK(brightness > 10.0f);
     CHECK(brightness < 240.0f);

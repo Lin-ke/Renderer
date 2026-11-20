@@ -76,6 +76,26 @@ TEST_CASE("DX12 upload buffer can publish a partial mapped write", "[rhi][dx12][
     test_utils::TestContext::reset();
 }
 
+TEST_CASE("Discarding recorded commands releases their owned draw data", "[rhi][arena]") {
+    std::weak_ptr<ImDrawData> recorded_data;
+    RHICommandList commands(CommandListInfo{});
+    auto data = std::make_shared<ImDrawData>();
+    recorded_data = data;
+    commands.imgui_render_draw_data(std::move(data));
+    REQUIRE_FALSE(recorded_data.expired());
+    commands.reset();
+    CHECK(recorded_data.expired());
+
+    {
+        RHICommandList discarded(CommandListInfo{});
+        auto next = std::make_shared<ImDrawData>();
+        recorded_data = next;
+        discarded.imgui_render_draw_data(std::move(next));
+        REQUIRE_FALSE(recorded_data.expired());
+    }
+    CHECK(recorded_data.expired());
+}
+
 TEST_CASE("DX12 RDG compute render copy and pooled descriptor reuse", "[rhi][dx12][rdg]") {
     test_utils::TestContext::reset();
     auto backend = EngineContext::rhi();
@@ -231,12 +251,29 @@ TEST_CASE("DX12 packed texture uploads preserve odd row pitches and mip layers",
     auto backend = EngineContext::rhi(); backend->check_debug_messages();
     auto texture = backend->create_texture({.format = FORMAT_R8G8B8A8_UNORM, .extent = {13,7,1}, .array_layers = 2,
         .mip_levels = 3, .type = RESOURCE_TYPE_TEXTURE | RESOURCE_TYPE_RW_TEXTURE}); REQUIRE(texture);
-    auto upload = backend->create_buffer({.size = 13*7*4*2, .memory_usage = MEMORY_USAGE_CPU_TO_GPU}); REQUIRE(upload);
-    auto* cpu = static_cast<uint8_t*>(upload->map()); REQUIRE(cpu);
-    for (uint32_t i = 0; i < 13*7*2; ++i) { cpu[i*4] = i < 13*7 ? 255 : 0; cpu[i*4+1] = i < 13*7 ? 0 : 255; cpu[i*4+2] = 0; cpu[i*4+3] = 255; }
-    upload->unmap();
+    constexpr size_t layer_pixels = 13 * 7;
+    std::array<uint8_t, layer_pixels * 2 * 4> packed{};
+    for (size_t i = 0; i < layer_pixels * 2; ++i) {
+        packed[i * 4] = i < layer_pixels ? 255 : 0;
+        packed[i * 4 + 1] = i < layer_pixels ? 0 : 255;
+        packed[i * 4 + 3] = 255;
+    }
     auto immediate = backend->get_immediate_command();
-    immediate->copy_buffer_to_texture(upload,0,texture,{TEXTURE_ASPECT_COLOR,0,0,2});
+    const TextureSubresourceLayers layers{TEXTURE_ASPECT_COLOR, 0, 0, 2};
+    SECTION("CPU bytes can be overwritten before submission") {
+        REQUIRE(immediate->upload_texture(packed, texture, layers));
+        packed.fill(0);
+    }
+    SECTION("RHI buffer source supports a byte offset") {
+        constexpr size_t source_offset = 8;
+        auto upload = backend->create_buffer({.size = source_offset + packed.size(), .memory_usage = MEMORY_USAGE_CPU_TO_GPU});
+        REQUIRE(upload);
+        auto* cpu = static_cast<uint8_t*>(upload->map());
+        REQUIRE(cpu);
+        std::memcpy(cpu + source_offset, packed.data(), packed.size());
+        upload->unmap();
+        immediate->copy_buffer_to_texture(upload, source_offset, texture, layers);
+    }
     immediate->generate_mips(texture); immediate->flush();
     auto readback = backend->create_buffer({.size = 3*1*4*2, .memory_usage = MEMORY_USAGE_GPU_TO_CPU}); REQUIRE(readback);
     immediate->copy_texture_to_buffer(texture,{TEXTURE_ASPECT_COLOR,2,0,2},readback,0); immediate->flush();
@@ -423,6 +460,70 @@ TEST_CASE("DX12 static geometry retains its staging data until submission", "[rh
     readback->unmap();
     CHECK_FALSE(backend->check_debug_messages("static geometry upload"));
 
+    test_utils::TestContext::reset();
+}
+
+TEST_CASE("DX12 mixed staging uploads survive page growth and asynchronous submission", "[rhi][dx12][upload]") {
+    test_utils::TestContext::reset();
+    auto backend = EngineContext::rhi();
+    backend->check_debug_messages();
+    auto command = backend->get_immediate_command();
+
+    constexpr uint64_t geometry_size = 5ull * 1024 * 1024 - 4;
+    constexpr uint64_t oversized_size = 9ull * 1024 * 1024;
+    const auto upload_geometry = [&](uint64_t size, uint8_t value) {
+        const std::vector<uint8_t> bytes(size, value);
+        return backend->create_static_buffer({.size = size, .type = RESOURCE_TYPE_VERTEX_BUFFER}, bytes.data());
+    };
+    auto first = upload_geometry(geometry_size, 11);
+    REQUIRE(first);
+
+    auto texture = backend->create_texture({.format = FORMAT_R8G8B8A8_UNORM, .extent = {1, 2, 1},
+        .type = RESOURCE_TYPE_TEXTURE});
+    REQUIRE(texture);
+    const std::array<uint8_t, 8> texels{17, 23, 29, 255, 31, 37, 41, 255};
+    const TextureSubresourceLayers layer{TEXTURE_ASPECT_COLOR, 0, 0, 1};
+    REQUIRE(command->upload_texture(texels, texture, layer));
+
+    auto shared_page = upload_geometry(16, 43);
+    auto second = upload_geometry(geometry_size, 53);
+    auto oversized = upload_geometry(oversized_size, 89);
+    REQUIRE(shared_page);
+    REQUIRE(second);
+    REQUIRE(oversized);
+    command->submit_pending();
+
+    auto next_batch = upload_geometry(16, 113);
+    auto pixels = backend->create_buffer({.size = texels.size(), .memory_usage = MEMORY_USAGE_GPU_TO_CPU});
+    constexpr uint64_t total_geometry_bytes = 2 * geometry_size + oversized_size + 32;
+    auto readback = backend->create_buffer({.size = total_geometry_bytes, .memory_usage = MEMORY_USAGE_GPU_TO_CPU});
+    REQUIRE(next_batch);
+    REQUIRE(pixels);
+    REQUIRE(readback);
+    command->copy_texture_to_buffer(texture, layer, pixels, 0);
+    uint64_t offset = 0;
+    for (const auto& buffer : {first, shared_page, second, oversized, next_batch}) {
+        command->copy_buffer(buffer, 0, readback, offset, buffer->get_info().size);
+        offset += buffer->get_info().size;
+    }
+    command->flush();
+
+    const auto* actual_texels = static_cast<const uint8_t*>(pixels->map());
+    REQUIRE(actual_texels);
+    CHECK(std::equal(texels.begin(), texels.end(), actual_texels));
+    pixels->unmap();
+
+    const auto* bytes = static_cast<const uint8_t*>(readback->map());
+    REQUIRE(bytes);
+    auto geometry = std::span(bytes, total_geometry_bytes);
+    const std::array<std::pair<uint64_t, uint8_t>, 5> expected{{
+        {geometry_size, 11}, {16, 43}, {geometry_size, 53}, {oversized_size, 89}, {16, 113}}};
+    for (const auto& [size, value] : expected) {
+        CHECK(std::ranges::all_of(geometry.first(size), [value](uint8_t byte) { return byte == value; }));
+        geometry = geometry.subspan(size);
+    }
+    readback->unmap();
+    CHECK_FALSE(backend->check_debug_messages("mixed staging upload"));
     test_utils::TestContext::reset();
 }
 

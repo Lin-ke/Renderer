@@ -13,10 +13,10 @@ Device: 等待 frame slot fence → GpuScene::prepare → 绑定物理 Buffer
 GPU: GpuSceneUpload → ResetDrawCount → CullAndBuildArgs → IndexedIndirect
 ```
 
-- `engine/function/render/render_system/gpu_scene.*`：Device 管理公共 position/index 几何池、对象 StructuredBuffer 和 View 常量。按源缓冲去重；几何来源列表变化时创建新池版本。对象的 model、local bounds、纯色、索引范围和逻辑 object ID 来自该帧快照。
-- `engine/function/render/render_pass/gpu_driven_pass.*`、`assets/shaders/gpu_driven.hlsl`：GPU 变换 AABB 八角点，进行六平面保守视锥测试，原子分配紧凑输出；生成可见实例索引、标准五字段 Args 与 GPU CountBuffer。一次 Indexed Indirect 提交不同网格和对象。
+- `engine/function/render/render_system/gpu_scene.*`：Device 管理对象 StructuredBuffer 和 View 常量。静态 Mesh 上传到普通绘制与 GPU Driven 共用的几何页，GPU Scene 只记录顶点和索引范围。
+- `engine/function/render/render_pass/gpu_driven_pass.*`、`assets/shaders/gpu_driven.hlsl`：GPU 变换 AABB 八角点，进行六平面保守视锥测试，生成可见实例索引、标准五字段 Args 与每页组合的 GPU CountBuffer。每对 position/index 页提交一次 Indexed Indirect，VS 用 `vertex_offset + SV_VertexID` 读取 position 页。
 - 实例索引用实例频率的 uint 顶点流传给 VS，`first_instance` 指向紧凑列表的槽位，再索引对象表；不依赖 `SV_InstanceID` 是否包含起始实例偏移。
-- 对象与上传缓冲按三个 frame slot 分开，复用前等待该 slot 的 fence。公共几何池为不可变版本；提交持有旧 Buffer，直到 GPU 完成。
+- 对象与上传缓冲按三个 frame slot 分开，复用前等待该 slot 的 fence。静态几何范围地址固定，提交持有几何页直到 GPU 完成。
 - RDG 支持 Buffer 延迟导入/绑定、`indirect_read`、`vertex_read`、`index_read`，以及自定义 Buffer Copy Pass 的 `read_buffer` / `write_buffer` / `execute`。资源依赖使上传和 Args 生产者保持活跃，不靠 `never_cull`。
 - RHI 增加 `RHIIndirectDrawInfo`，包含参数缓冲、64 位偏移、最大数量、可选 stride、GPU CountBuffer 和计数偏移。DX12 缓存标准 Signature；即时和延迟命令都保留所引用的 Buffer。
 
@@ -34,7 +34,7 @@ xmake run sun_temple game/assets/sun_temple/source --gpu-driven --frames 12 --pr
 
 尚未接入贴图、PBR 光照、Alpha Mask、材质状态分组、GPU LOD/HZB、Visibility Buffer 或 shading bins；这些属于 B/C 阶段。Sun Temple 纯色模式用于验证真实场景的几何和提交链路，不能与原有 PBR 作同画质性能对照。正常渲染没有可见数回读；现有 `FrameStats::visible_batches` 仅代表 CPU 路径，GPU 模式填零。
 
-公共池当前复制已有 Mesh 的 GPU 几何缓冲，保留原有路径的源缓冲，因此会增加一份 position/index 几何显存。后续应将静态几何的公共分配前移到资源上传流程，减少这份重复存储。
+普通 PBR 路径用同一几何页构建顶点和索引 View，范围保留 Mesh 自己的偏移与大小。当前几何页按类型和 stride 分配，典型容量为 16 MiB，写满再创建新页。页内范围随页一起回收。
 
 验证记录（Debug）：`xmake build -a` 成功；`xmake run utest` 通过 45 个用例、734 个断言。Sun Temple 的 1,056 个网格实例完成 12 帧 Game/Render/Device 提交，报告包含 12 张 RDG 图和 12 帧 GPU 记录，退出前 DX12 调试消息检查通过。输出为 `build/test-results/sun-temple-gpu-driven.png` 和 `sun-temple-gpu-driven-profile.json/.html`。
 

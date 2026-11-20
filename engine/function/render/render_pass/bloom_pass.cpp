@@ -20,22 +20,18 @@ static_assert(sizeof(BloomParameters) == 16);
 
 void BloomPass::init() {
     const auto backend = EngineContext::rhi();
-    const auto source = ShaderUtils::load_shader_source("bloom.hlsl");
-    if (!backend || !source) {
-        ERR(LogBloom, "Cannot load bloom.hlsl");
-        return;
-    }
+    if (!backend) return;
 
-    auto create_shader = [&](const char* entry, ShaderFrequency frequency, const char* profile) {
+    const auto create_shader = [&](const char* entry, ShaderFrequency frequency) {
         return backend->create_shader({.entry = entry, .frequency = frequency,
-            .code = backend->compile_shader(source->c_str(), entry, profile)});
+            .code = ShaderUtils::load_builtin_shader("bloom", entry)});
     };
-    const auto bright = create_shader("BrightCS", SHADER_FREQUENCY_COMPUTE, "cs_5_0");
-    const auto blur = create_shader("BlurCS", SHADER_FREQUENCY_COMPUTE, "cs_5_0");
-    const auto vertex = create_shader("CompositeVS", SHADER_FREQUENCY_VERTEX, "vs_5_0");
-    const auto fragment = create_shader("CompositePS", SHADER_FREQUENCY_FRAGMENT, "ps_5_0");
+    const auto bright = create_shader("BrightCS", SHADER_FREQUENCY_COMPUTE);
+    const auto blur = create_shader("BlurCS", SHADER_FREQUENCY_COMPUTE);
+    const auto vertex = create_shader("CompositeVS", SHADER_FREQUENCY_VERTEX);
+    const auto fragment = create_shader("CompositePS", SHADER_FREQUENCY_FRAGMENT);
     if (!bright || !blur || !vertex || !fragment) {
-        ERR(LogBloom, "Failed to compile bloom shaders");
+        ERR(LogBloom, "Failed to load bloom shaders");
         return;
     }
 

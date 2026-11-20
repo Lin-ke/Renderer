@@ -65,9 +65,9 @@ void DeferredLightingPass::create_shaders() {
     if (!backend) return;
     
     // Load pre-compiled vertex shader
-    auto vs_code = ShaderUtils::load_or_compile("deferred_lighting_vs.cso", nullptr, "VSMain", "vs_5_0");
+    auto vs_code = ShaderUtils::load_builtin_shader("deferred_lighting", "VSMain");
     if (vs_code.empty()) {
-        ERR(LogDeferredLighting, "Failed to load/compile vertex shader");
+        ERR(LogDeferredLighting, "Failed to load vertex shader");
         return;
     }
     
@@ -86,9 +86,9 @@ void DeferredLightingPass::create_shaders() {
     vertex_shader_->shader_ = vs;
     
     // Load pre-compiled pixel shader
-    auto ps_code = ShaderUtils::load_or_compile("deferred_lighting_ps.cso", nullptr, "PSMain", "ps_5_0");
+    auto ps_code = ShaderUtils::load_builtin_shader("deferred_lighting", "PSMain");
     if (ps_code.empty()) {
-        ERR(LogDeferredLighting, "Failed to load/compile pixel shader");
+        ERR(LogDeferredLighting, "Failed to load pixel shader");
         return;
     }
     

@@ -11,6 +11,9 @@ xmake run sun_temple "game/assets/sun_temple/source" --reimport
 # 从项目内的原生资源加载
 xmake run sun_temple "game/assets/sun_temple/source"
 
+# 已有原生资源时，可独立生成运行包
+xmake run sun_temple "game/assets/sun_temple/source" --cook
+
 # 隐藏窗口截图，完成后退出
 xmake run sun_temple "game/assets/sun_temple/source" --capture "build/test-results/sun_temple.png"
 
@@ -19,7 +22,9 @@ xmake run sun_temple "game/assets/sun_temple/source" --bloom --capture "build/te
 ```
 
 WASD 移动，右键拖动转向，Space/Ctrl 升降，Ctrl+S 保存场景。
+导入完成后会生成 `assets/sun_temple/scene.assetpack`。正常启动优先读取运行包。已有原生资源可用 `--cook` 生成包，包可独立于 FBX 和散文件运行。散文件还在时，Ctrl+S 仍可保存场景，下次启动会读取更新后的散文件。也可以用 `--loose` 强制读取散文件，编辑后运行 `--cook` 更新包。
 `--frames N` 限制运行帧数，`--verbose` 输出完整导入日志。
+`--project <目录>` 将导入与原生加载指向该项目的 `assets` 目录，便于独立验证重新导入的资源。
 `--bloom` 开启半分辨率亮部提取与横纵高斯模糊，参数默认 threshold=0.25、intensity=0.8。游戏编辑器的 Renderer Debug 面板也提供 Bloom 开关和参数。
 
 `--gpu-driven` 启用第一阶段的 GPU 视锥剔除与 Indexed Indirect 纯色几何路径，默认关闭。它用于验证真实三线程场景提交，当前不包含 PBR/贴图和 Alpha Mask，不能与默认路径作同画质性能对照。运行和实现边界见 [gpu_driven.md](gpu_driven.md)。
@@ -46,6 +51,7 @@ xmake run sun_temple game/assets/sun_temple/source --profile --frames 6 --bloom 
 - `scene.asset` 引用多个 Model。生成的 Model、Mesh、Material、Texture 按 UID 保存在同一目录，打开原生场景时直接加载这些依赖。
 - `ModelImportOptions` 提供左手坐标转换和 Specular-as-ARM 两个源格式选项。
 - 导入时从 DDS 取出 BC1、BC3、BC5 的原始 mip 数据，以 Zstd 帧存入纹理 `.binasset` 的数据字段。DX12 加载时解开 Zstd 并逐级上传 BC 块，保留贴图的 sRGB 或线性采样。
+- 导入时将 `SunTemple_Skybox.hdr` 转成六面的 RGBA16F cubemap 并写入原生纹理资产。原生加载直接上传 cubemap。旧场景的全景图仍可加载，重新导入后切换为烘焙资产。
 - GBuffer 使用实际切线构建 TBN，重建 BC5 法线 Z；材质剔除模式支持双面植被。
 - 场景使用导出相机的位置与朝向，并配置方向光。当前照明没有完整复现原场景的环境光和反射效果。
 

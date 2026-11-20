@@ -13,11 +13,7 @@ class PanoramaConverter;
 /**
  * @brief Skybox material for rendering environment cubemap
  * 
- * SkyboxMaterial manages a panorama texture (equirectangular) that is converted
- * to a cube texture for rendering. The conversion happens on-demand when the
- * cube texture is needed for rendering.
- * 
- * Rendering flow: Panorama (2D equirectangular) -> Cube Texture -> Skybox Rendering
+ * SkyboxMaterial loads a baked cubemap or converts a source panorama on demand.
  */
 class SkyboxMaterial : public Material {
 public:
@@ -33,43 +29,41 @@ public:
     
     // Panorama texture (input - equirectangular 2D texture)
     void set_panorama_texture(TextureRef texture);
-    TextureRef get_panorama_texture() const { return panorama_texture_; }
-    
-    // Cube texture (generated from panorama, cached)
-    // This returns the generated cube texture, or nullptr if not yet generated
-    TextureRef get_cube_texture() const { return cube_texture_; }
+    TextureRef get_panorama_texture() const;
+    TextureRef get_cube_texture() const;
+    bool bake_cubemap();
     
     // Ensure cube texture is up-to-date (called before rendering)
     // Returns true if cube texture is ready for rendering
     bool ensure_cube_texture_ready();
-    bool is_cube_texture_ready() const { return cube_texture_ && !cube_texture_dirty_; }
+    bool is_cube_texture_ready() const;
     
     // Check if cube texture needs to be regenerated
-    bool is_cube_texture_dirty() const { return cube_texture_dirty_; }
+    bool is_cube_texture_dirty() const { return !is_cube_texture_ready(); }
     
     // Mark cube texture as dirty (force regeneration)
     void mark_cube_texture_dirty() { cube_texture_dirty_ = true; }
 
-    // Asset dependencies - only panorama texture needs to be serialized
-    // Note: cube_texture_ is generated at runtime, not serialized
-    // Note: shaders are managed by SkyboxPass at runtime, not serialized
-    ASSET_DEPS(
-        (TextureRef, panorama_texture_)
-    )
+    void traverse_deps(std::function<void(AssetRef)> callback) const override;
 
     friend class cereal::access;
     template <class Archive>
     void serialize(Archive& ar) {
         ar(cereal::base_class<Material>(this));
-        serialize_deps(ar);
+        // The existing archive slot can reference a panorama or a baked cubemap.
+        ar(cereal::make_nvp("panorama_texture_", environment_texture_uid_));
         ar(cereal::make_nvp("intensity", intensity_));
         ar(cereal::make_nvp("cube_texture_resolution", cube_texture_resolution_));
     }
 
 protected:
+    void load_asset_deps() override;
+    void save_asset_deps() override;
     // Generate cube texture from panorama using GPU
     void update_cube_texture();
-    
+
+    TextureRef environment_texture_;
+    UID environment_texture_uid_;
     float intensity_ = 1.0f;
     uint32_t cube_texture_resolution_ = 512;  // Resolution of generated cubemap
     

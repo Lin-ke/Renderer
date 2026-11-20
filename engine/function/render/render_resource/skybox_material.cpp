@@ -28,32 +28,72 @@ void SkyboxMaterial::set_panorama_texture(TextureRef texture) {
         return;
     }
     
-    // Only mark dirty if texture actually changed
-    if (panorama_texture_ != texture) {
-        panorama_texture_ = texture;
+    if (environment_texture_ != texture) {
+        environment_texture_ = std::move(texture);
+        cube_texture_.reset();
         cube_texture_dirty_ = true;
+        mark_dirty();
     }
+}
+
+TextureRef SkyboxMaterial::get_panorama_texture() const {
+    if (environment_texture_ && environment_texture_->get_texture_type() == TextureType::Texture2D)
+        return environment_texture_;
+    return nullptr;
+}
+
+TextureRef SkyboxMaterial::get_cube_texture() const {
+    if (environment_texture_ && environment_texture_->get_texture_type() == TextureType::TextureCube)
+        return environment_texture_;
+    return cube_texture_;
+}
+
+bool SkyboxMaterial::is_cube_texture_ready() const {
+    const auto cube = get_cube_texture();
+    return cube && cube->texture_ && cube->texture_view_ && (cube == environment_texture_ || !cube_texture_dirty_);
 }
 
 bool SkyboxMaterial::ensure_cube_texture_ready() {
-    if (!panorama_texture_) {
-        return false;
-    }
-    
-    if (cube_texture_ && !cube_texture_dirty_) {
-        return true;  // Already up to date
-    }
-    
-    // Need to generate/update cube texture
+    if (is_cube_texture_ready()) return true;
+    if (!get_panorama_texture()) return false;
     update_cube_texture();
-    
-    return cube_texture_ != nullptr;
+    return is_cube_texture_ready();
+}
+
+bool SkyboxMaterial::bake_cubemap() {
+    auto panorama = get_panorama_texture();
+    if (!panorama) return is_cube_texture_ready();
+
+    bool baked = false;
+    EngineContext::run_device_task([&] {
+        if (!ensure_cube_texture_ready() || !cube_texture_->bake_cubemap()) return;
+        const auto uid = panorama->get_uid();
+        if (!uid.is_empty()) {
+            cube_texture_->set_uid(UID::from_hash(uid.to_string() + ":cubemap-v1:" + std::to_string(cube_texture_resolution_)));
+        }
+        environment_texture_ = std::move(cube_texture_);
+        converter_.reset();
+        mark_dirty();
+        baked = true;
+    });
+    return baked;
+}
+
+void SkyboxMaterial::traverse_deps(std::function<void(AssetRef)> callback) const {
+    AssetLogic::visit(callback, environment_texture_);
+}
+
+void SkyboxMaterial::load_asset_deps() {
+    AssetLogic::load(environment_texture_, environment_texture_uid_);
+}
+
+void SkyboxMaterial::save_asset_deps() {
+    AssetLogic::sync(environment_texture_, environment_texture_uid_);
 }
 
 void SkyboxMaterial::update_cube_texture() {
-    if (!panorama_texture_) {
-        return;
-    }
+    auto panorama = get_panorama_texture();
+    if (!panorama) return;
     
     auto rhi = EngineContext::rhi();
     if (!rhi) {
@@ -71,7 +111,7 @@ void SkyboxMaterial::update_cube_texture() {
     }
     
     // Perform conversion
-    cube_texture_ = converter_->convert(panorama_texture_, cube_texture_resolution_);
+    cube_texture_ = converter_->convert(panorama, cube_texture_resolution_);
     
     if (cube_texture_) {
         cube_texture_dirty_ = false;

@@ -6,6 +6,9 @@
 DEFINE_LOG_TAG(LogDX12Resources, "DX12Resources");
 
 DX12Buffer::DX12Buffer(const RHIBufferInfo& info, std::shared_ptr<DX12Backend> backend) : RHIBuffer(info), backend_(backend) {}
+DX12Buffer::DX12Buffer(const RHIBufferInfo& info, std::shared_ptr<DX12GeometryPage> page, uint64_t offset)
+    : RHIBuffer(info), geometry_page_(std::move(page)), buffer_offset_(offset),
+      current_gpu_address_(geometry_page_->buffer->get_current_gpu_address() + offset) {}
 DX12Buffer::~DX12Buffer() { destroy(); }
 bool DX12Buffer::init() {
     auto backend = backend_.lock();
@@ -63,8 +66,13 @@ void DX12Buffer::unmap_written_range(uint64_t offset, uint64_t size) {
 void DX12Buffer::destroy() {
     if (resource_ && persistent_mapped_ptr_) resource_->Unmap(0, nullptr);
     persistent_mapped_ptr_ = nullptr; active_map_ptr_ = nullptr; resource_.Reset();
+    geometry_page_.reset();
 }
 void DX12Buffer::transition(ID3D12GraphicsCommandList* command, D3D12_RESOURCE_STATES state) {
+    if (geometry_page_) {
+        geometry_page_->buffer->transition(command, state);
+        return;
+    }
     if (heap_type_ != D3D12_HEAP_TYPE_DEFAULT) return;
     D3D12_RESOURCE_BARRIER barrier = {};
     if (state == state_) {

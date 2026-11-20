@@ -7,6 +7,7 @@
 #include "rhi_memory.h"
 #include <array>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -274,6 +275,9 @@ public:
     virtual void copy_texture_to_buffer(RHITextureRef src, TextureSubresourceLayers src_subresource, RHIBufferRef dst, uint64_t dst_offset) = 0;
 
     virtual void copy_buffer_to_texture(RHIBufferRef src, uint64_t src_offset, RHITextureRef dst, TextureSubresourceLayers dst_subresource) = 0;
+
+    // Copies tightly packed CPU bytes into staging before returning and records the texture copy.
+    virtual bool upload_texture(std::span<const uint8_t> data, RHITextureRef dst, TextureSubresourceLayers dst_subresource) = 0;
 
     virtual void copy_buffer(RHIBufferRef src, uint64_t src_offset, RHIBufferRef dst, uint64_t dst_offset, uint64_t size) = 0;
 

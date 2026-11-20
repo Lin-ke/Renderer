@@ -335,6 +335,7 @@ void RDGBuilder::plan_pass_barriers(RDGPassNodeRef pass, const RHICommandListRef
         if ((edge->is_output() && !edge->as_buffer_write) != after) return;
         auto resource = resolve(node);
         if (resource->get_info().memory_usage != MEMORY_USAGE_GPU_ONLY) return;
+        if (auto backing = resource->get_backing_buffer()) resource = std::move(backing);
         const auto state = edge->as_shader_read && edge->type == RESOURCE_TYPE_UNIFORM_BUFFER ?
             RESOURCE_STATE_VERTEX_BUFFER : edge->state;
         auto [iter, inserted] = buffers.try_emplace(resource.get(), node->init_state_);

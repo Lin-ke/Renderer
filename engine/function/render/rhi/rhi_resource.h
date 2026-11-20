@@ -105,6 +105,9 @@ public:
     // The caller changed only this byte range of the mapped buffer.
     virtual void unmap_written_range(uint64_t, uint64_t) { unmap(); }
     virtual std::vector<uint8_t> snapshot_data() const { return {}; }
+    // A range can keep its own size and stride while sharing a native buffer.
+    virtual RHIBufferRef get_backing_buffer() const { return {}; }
+    virtual uint64_t get_buffer_offset() const { return 0; }
 
     inline const RHIBufferInfo& get_info() const { return info_; }
 

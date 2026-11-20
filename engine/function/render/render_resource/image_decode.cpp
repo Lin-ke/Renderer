@@ -72,6 +72,16 @@ std::optional<BcImage> decode_dds_bc(std::span<const uint8_t> bytes, RHIFormat r
     return result;
 }
 
+size_t peek_hdr_rgba_size(std::span<const uint8_t> bytes) {
+    if (bytes.empty() || bytes.size() > (std::numeric_limits<int>::max)()) return 0;
+    const auto size = static_cast<int>(bytes.size());
+    if (!stbi_is_hdr_from_memory(bytes.data(), size)) return 0;
+    int width = 0, height = 0, channels = 0;
+    if (!stbi_info_from_memory(bytes.data(), size, &width, &height, &channels) || width <= 0 || height <= 0) return 0;
+    const uint64_t rgba_bytes = uint64_t(width) * uint64_t(height) * 4;
+    return rgba_bytes <= (std::numeric_limits<size_t>::max)() ? static_cast<size_t>(rgba_bytes) : 0;
+}
+
 std::optional<DecodedImage> decode_image_rgba(std::span<const uint8_t> bytes) {
     if (bytes.empty()) return std::nullopt;
     DecodedImage result;

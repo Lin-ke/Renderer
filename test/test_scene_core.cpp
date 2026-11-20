@@ -1,4 +1,5 @@
 #include "test/test_assertions.h"
+#include <catch2/catch_approx.hpp>
 #include "test/test_utils.h"
 #include "engine/main/engine_context.h"
 #include "engine/function/framework/scene.h"
@@ -12,6 +13,8 @@
 #include "engine/function/asset/asset_manager.h"
 
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 
 /**
  * @file test_scene_core.cpp
@@ -48,6 +51,28 @@ TEST_CASE("Scene dependencies round-trip through native assets", "[scene]") {
     renderer->set_material(override_material, 0);
     assets->save_asset(scene, scene_path);
 
+    SECTION("Metadata fields can be reordered in edited scene JSON") {
+        const auto physical = assets->get_physical_path(scene_path);
+        REQUIRE(physical);
+        std::string json;
+        {
+            std::ifstream input(*physical, std::ios::binary);
+            json.assign(std::istreambuf_iterator<char>(input), {});
+        }
+        const auto uid_start = json.find("    \"uid\":");
+        REQUIRE(uid_start != std::string::npos);
+        const auto uid_end = json.find('\n', uid_start);
+        REQUIRE(uid_end != std::string::npos);
+        const auto uid_line = json.substr(uid_start, uid_end - uid_start + 1);
+        json.erase(uid_start, uid_line.size());
+        const auto payload_start = json.find("\n    \"asset\":");
+        REQUIRE(payload_start != std::string::npos);
+        json.insert(payload_start + 1, uid_line);
+        std::ofstream output(*physical, std::ios::binary);
+        REQUIRE(static_cast<bool>(output << json));
+    }
+    SECTION("Metadata fields use the native archive order") {}
+
     for (const AssetRef& asset : {AssetRef(scene), AssetRef(model), AssetRef(mesh), AssetRef(material),
             AssetRef(override_material)}) {
         REQUIRE_FALSE(asset->get_uid().is_empty());
@@ -82,6 +107,119 @@ TEST_CASE("Scene dependencies round-trip through native assets", "[scene]") {
     auto* transform = renderers.front()->get_owner()->get_component<TransformComponent>();
     REQUIRE(transform);
     CHECK(transform->transform.get_scale().x == 0.5f);
+
+    test_utils::TestContext::reset();
+}
+
+TEST_CASE("An intact scene header lets asset discovery proceed before payload validation", "[scene][asset_load]") {
+    test_utils::TestContext::reset();
+    auto* assets = EngineContext::asset();
+    const auto dependency = std::make_shared<Scene>();
+    dependency->set_uid(UID::generate());
+    assets->save_asset(dependency, "/Game/header_prefix/dependency.asset");
+
+    const auto uid = UID::generate();
+    const std::string path = "/Game/header_prefix/incomplete.asset";
+    const auto physical = assets->get_physical_path(path);
+    REQUIRE(physical);
+    {
+        std::ofstream output(*physical, std::ios::binary);
+        output << "{\"uid\":\"" << uid.to_string() << "\",\"deps\":[\""
+            << dependency->get_uid().to_string() << "\"],\"asset\":{";
+        REQUIRE(output.good());
+    }
+
+    AssetManager reader;
+    reader.init(test_utils::TestContext::project_dir());
+    REQUIRE(reader.get_uid_by_path(path) == uid);
+    const auto futures = reader.enqueue_load_task(uid);
+    REQUIRE(futures.size() == 2);
+    const auto loaded_dependency = futures.front().get();
+    REQUIRE(loaded_dependency);
+    CHECK(loaded_dependency->get_uid() == dependency->get_uid());
+    CHECK_FALSE(futures.back().get());
+    std::filesystem::remove(*physical);
+    test_utils::TestContext::reset();
+}
+
+TEST_CASE("A cooked scene restores reflected camera and hierarchy transforms", "[scene][asset_load][asset_pack]") {
+    test_utils::TestContext::reset();
+    auto* assets = EngineContext::asset();
+    std::string path;
+    SECTION("JSON scene authored with compact transform fields") { path = "/Game/asset_pack/camera.asset"; }
+    SECTION("Binary scene with reflected component properties") { path = "/Game/asset_pack/camera.binasset"; }
+    auto scene = std::make_shared<Scene>();
+    const std::string camera_name = "Camera \"A\" \\ Floor";
+    auto* camera_entity = scene->create_entity(camera_name);
+    auto* transform = camera_entity->add_component<TransformComponent>();
+    transform->transform.set_position({0, 2, -8});
+    transform->transform.set_rotation(Vec3{10, -25, 0});
+    const auto expected_front = transform->transform.front();
+    camera_entity->add_component<CameraComponent>()->set_fov(52.0f);
+    auto child = std::make_unique<Entity>();
+    child->add_component<TransformComponent>()->transform.set_scale({2, 3, 4});
+    camera_entity->add_child(std::move(child));
+    assets->save_asset(scene, path);
+
+    const auto project = test_utils::TestContext::project_dir();
+    const auto pack = project / "camera.assetpack";
+    REQUIRE(assets->cook_game_pack(path, pack));
+
+    AssetManager runtime;
+    runtime.init(project / "packed_camera_project", pack);
+    const auto loaded = runtime.load_asset<Scene>(path);
+    REQUIRE(loaded);
+    REQUIRE(loaded->entities_.size() == 1);
+    CHECK(loaded->entities_.front()->get_name() == camera_name);
+    const auto* camera = loaded->get_camera();
+    REQUIRE(camera);
+    CHECK(camera->get_fov() == 52.0f);
+    CHECK(camera->get_position().y == 2.0f);
+    CHECK(camera->get_position().z == -8.0f);
+    CHECK(camera->get_front().dot(expected_front) == Catch::Approx(1.0f).margin(0.00001f));
+    const auto& children = loaded->entities_.front()->get_children();
+    REQUIRE(children.size() == 1);
+    const auto* child_transform = children.front()->get_component<TransformComponent>();
+    REQUIRE(child_transform);
+    CHECK(child_transform->transform.get_scale().y == 3.0f);
+    test_utils::TestContext::reset();
+}
+
+TEST_CASE("Cyclic asset dependencies finish with failed load results", "[scene][asset_load]") {
+    test_utils::TestContext::reset();
+    auto* assets = EngineContext::asset();
+    const auto first = UID::generate();
+    const auto second = UID::generate();
+    const auto write_asset = [&](const UID& uid, const UID& dependency) {
+        auto scene = std::make_shared<Scene>();
+        scene->set_uid(uid);
+        const auto path = "/Game/cyclic_dependencies/" + uid.to_string() + ".asset";
+        assets->save_asset(scene, path);
+        const auto physical = assets->get_physical_path(path);
+        REQUIRE(physical);
+        std::string json;
+        {
+            std::ifstream input(*physical, std::ios::binary);
+            json.assign(std::istreambuf_iterator<char>(input), {});
+        }
+        const auto deps = json.find("\"deps\":");
+        REQUIRE(deps != std::string::npos);
+        const auto start = json.find('[', deps);
+        const auto end = json.find(']', start);
+        REQUIRE(end != std::string::npos);
+        json.replace(start + 1, end - start - 1, "\"" + dependency.to_string() + "\"");
+        std::ofstream output(*physical, std::ios::binary);
+        REQUIRE(static_cast<bool>(output << json));
+    };
+    write_asset(first, second);
+    write_asset(second, first);
+
+    AssetManager reader;
+    reader.init(test_utils::TestContext::project_dir());
+    const auto futures = reader.enqueue_load_task(first);
+    REQUIRE(futures.size() == 2);
+    CHECK_FALSE(futures.front().get());
+    CHECK_FALSE(futures.back().get());
 
     test_utils::TestContext::reset();
 }

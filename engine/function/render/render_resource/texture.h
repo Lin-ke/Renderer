@@ -6,6 +6,7 @@
 #include "engine/core/math/extent.h"
 #include "engine/core/reflect/math_reflect.h"
 #include <cstdint>
+#include <atomic>
 #include <vector>
 #include <string>
 #include <memory>
@@ -43,6 +44,7 @@ public:
     RHITextureViewRef texture_view_;
 
     void set_data(void* data, uint32_t size);
+    bool bake_cubemap();
 
     uint32_t texture_id_ = 0;
 
@@ -79,7 +81,19 @@ protected:
     void ensure_virtual_paths();   // Convert physical paths to virtual paths before saving
 
 private:
-    Texture() = default;
+    friend class AssetManager;
+    struct PreparedUpload;
+    static constexpr uint64_t prepared_upload_budget = 64ull * 1024 * 1024;
+    uint64_t upload_preparation_size() const;
+    void prepare_device_upload();
+    bool is_baked_cubemap() const;
+    size_t baked_cubemap_size() const;
+    void load_baked_cubemap(std::span<const uint8_t> bytes, bool batch_uploads);
+    void discard_failed_upload();
+    Texture();
+
+    std::unique_ptr<PreparedUpload> prepared_upload_;
+    std::atomic<bool> prepared_device_upload_ = false;
     
 public:
     // Constructor for internal use (e.g., PanoramaConverter) that skips init_rhi

@@ -1,5 +1,6 @@
 #include "engine/function/render/render_resource/panorama_converter.h"
 #include "engine/main/engine_context.h"
+#include "engine/function/render/render_resource/shader_utils.h"
 #include "engine/function/render/render_system/render_system.h"
 #include "engine/core/log/Log.h"
 #include <cstring>
@@ -82,56 +83,9 @@ bool PanoramaConverter::create_shaders() {
     auto backend = EngineContext::rhi();
     if (!backend) return false;
     
-    // Compile compute shader from source
-    const char* cs_source = R"(
-        RWTexture2DArray<float4> output_cubemap : register(u0);
-        Texture2D<float4> panorama_texture : register(t0);
-        SamplerState panorama_sampler : register(s0);
-        
-        cbuffer PushConstantsCB : register(b0) {
-            uint face_index;
-            uint resolution;
-        };
-        
-        float3 get_cubemap_direction(uint face, float2 uv) {
-            float2 pos = uv * 2.0 - 1.0;
-            float3 dir;
-            switch (face) {
-                case 0: dir = float3(1.0, -pos.y, -pos.x); break;
-                case 1: dir = float3(-1.0, -pos.y, pos.x); break;
-                case 2: dir = float3(pos.x, 1.0, pos.y); break;
-                case 3: dir = float3(pos.x, -1.0, -pos.y); break;
-                case 4: dir = float3(pos.x, -pos.y, 1.0); break;
-                case 5: dir = float3(-pos.x, -pos.y, -1.0); break;
-                default: dir = float3(0.0, 0.0, 1.0); break;
-            }
-            return normalize(dir);
-        }
-        
-        float2 direction_to_equirect_uv(float3 dir) {
-            float phi = atan2(dir.z, dir.x);
-            float theta = asin(clamp(dir.y, -1.0, 1.0));
-            float u = phi / (2.0 * 3.14159265359) + 0.5;
-            float v = theta / 3.14159265359 + 0.5;
-            return float2(u, v);
-        }
-        
-        [numthreads(8, 8, 1)]
-        void CSMain(uint3 dispatch_id : SV_DispatchThreadID) {
-            uint2 xy = dispatch_id.xy;
-            if (xy.x >= resolution || xy.y >= resolution) return;
-            
-            float2 uv = (float2(xy) + 0.5) / float2(resolution, resolution);
-            float3 dir = get_cubemap_direction(face_index, uv);
-            float2 panorama_uv = direction_to_equirect_uv(dir);
-            float4 color = panorama_texture.SampleLevel(panorama_sampler, panorama_uv, 0);
-            output_cubemap[int3(xy, face_index)] = color;
-        }
-    )";
-    
-    auto cs_code = backend->compile_shader(cs_source, "CSMain", "cs_5_0");
+    auto cs_code = render::ShaderUtils::load_builtin_shader("panorama_to_cubemap_cs", "CSMain");
     if (cs_code.empty()) {
-        ERR(LogPanoramaConverter, "Failed to compile compute shader");
+        ERR(LogPanoramaConverter, "Failed to load compute shader bytecode");
         return false;
     }
     

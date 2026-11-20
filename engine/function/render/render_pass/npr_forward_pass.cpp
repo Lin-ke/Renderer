@@ -22,11 +22,6 @@ DEFINE_LOG_TAG(LogNPRForwardPass, "NPRForwardPass");
 
 namespace render {
 
-// Load pre-compiled shader or compile from source file
-static std::vector<uint8_t> load_shader(const std::string& cso_name, const char* entry, const char* profile) {
-    return render::ShaderUtils::load_or_compile(cso_name, nullptr, entry, profile);
-}
-
 NPRForwardPass::NPRForwardPass() = default;
 
 NPRForwardPass::~NPRForwardPass() {
@@ -81,9 +76,9 @@ void NPRForwardPass::create_shaders() {
     if (!backend) return;
     
     // Load vertex shader
-    auto vs_code = load_shader("npr_forward_vs.cso", "VSMain", "vs_5_0");
+    auto vs_code = ShaderUtils::load_builtin_shader("npr_forward", "VSMain");
     if (vs_code.empty()) {
-        ERR(LogNPRForwardPass, "Failed to load/compile vertex shader");
+        ERR(LogNPRForwardPass, "Failed to load vertex shader");
         return;
     }
     
@@ -102,9 +97,9 @@ void NPRForwardPass::create_shaders() {
     vertex_shader_->shader_ = vs;
     
     // Load fragment shader
-    auto fs_code = load_shader("npr_forward_ps.cso", "PSMain", "ps_5_0");
+    auto fs_code = ShaderUtils::load_builtin_shader("npr_forward", "PSMain");
     if (fs_code.empty()) {
-        ERR(LogNPRForwardPass, "Failed to load/compile fragment shader");
+        ERR(LogNPRForwardPass, "Failed to load fragment shader");
         return;
     }
     

@@ -69,6 +69,7 @@ inline std::shared_ptr<Scene> import_scene(const std::filesystem::path& source_d
         if (panorama->texture_) {
             auto material = std::make_shared<SkyboxMaterial>();
             material->set_panorama_texture(panorama);
+            if (!material->bake_cubemap()) return nullptr;
             auto* sky = scene->create_entity("Sky");
             sky->add_component<TransformComponent>();
             auto* component = sky->add_component<SkyboxComponent>();

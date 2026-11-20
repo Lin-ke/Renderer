@@ -1,5 +1,6 @@
 #include "test/test_assertions.h"
 #include "test/test_utils.h"
+#include "engine/core/os/thread_pool.h"
 #include "engine/main/engine_context.h"
 #include "engine/function/asset/asset_manager.h"
 #include "engine/function/render/render_resource/mesh.h"
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <sstream>
 
 TEST_CASE("Native mesh archives reload compact attributes into correct GPU buffers", "[render_resource][asset_load]") {
     test_utils::TestContext::reset();
@@ -27,15 +29,15 @@ TEST_CASE("Native mesh archives reload compact attributes into correct GPU buffe
     append(positions); append(normals); append(tangents); append(uvs); append(indices);
     auto* assets = EngineContext::asset();
     auto backend = EngineContext::rhi();
-    for (const auto* extension : {".asset", ".binasset"}) {
-        const std::string path = std::string("/Game/compact_mesh/triangle") + extension;
+    for (const auto* filename : {"triangle.asset", "triangle.binasset", "legacy.binasset"}) {
+        const std::string path = std::string("/Game/compact_mesh/") + filename;
         auto mesh = Mesh::Create(positions, normals, tangents, uvs, indices, "CompactMesh");
         assets->save_asset(mesh, path);
         const auto uid = mesh->get_uid();
         assets->unload_asset(uid);
         mesh.reset();
         const std::string original = "947.584961 416.000000 -189.129379";
-        if (std::string_view(extension) == ".asset") {
+        if (path.ends_with(".asset")) {
             // Human-edited legacy JSON can contain signs, exponents and whitespace.
             const auto physical = assets->get_physical_path(path);
             REQUIRE(physical);
@@ -45,18 +47,26 @@ TEST_CASE("Native mesh archives reload compact attributes into correct GPU buffe
             REQUIRE(offset != std::string::npos);
             encoded.replace(offset, original.size(), "+9.47584961e2\\t4.16e2  -1.89129379e2");
             { std::ofstream file(*physical); file << encoded; }
-        } else {
-            // Exercise long legacy strings beyond the decoder's stack buffer.
+        } else if (path.ends_with("legacy.binasset")) {
+            // Recreate the former vector archives, including a string larger than the reader's stack buffer.
             const auto physical = assets->get_physical_path(path);
             REQUIRE(physical);
             std::string encoded;
             { std::ifstream file(*physical, std::ios::binary); encoded.assign(std::istreambuf_iterator<char>(file), {}); }
-            const auto offset = encoded.find(original);
+            const uint64_t count = positions.size();
+            std::string prefix(sizeof(uint64_t), '\xff');
+            prefix.append(reinterpret_cast<const char*>(&count), sizeof(count));
+            prefix.append(reinterpret_cast<const char*>(positions.data()), positions.size() * sizeof(Vec3));
+            const auto offset = encoded.find(prefix);
             REQUIRE(offset != std::string::npos);
-            const auto padded = std::string(300, ' ') + original;
-            const uint64_t size = padded.size();
-            encoded.replace(offset, original.size(), padded);
-            std::memcpy(encoded.data() + offset - sizeof(size), &size, sizeof(size));
+            const auto dense_size = 8 * sizeof(uint64_t) + expected.size() - indices.size() * sizeof(uint32_t);
+            std::vector<std::string> position_text;
+            for (const auto& position : positions) position_text.push_back(Utils::to_compact_string(position, 3));
+            position_text.front().insert(0, 300, ' ');
+            std::ostringstream legacy(std::ios::binary);
+            cereal::BinaryOutputArchive archive(legacy);
+            archive(position_text, normals, tangents, uvs, std::vector<Vec3>{}, std::vector<IVec4>{}, std::vector<Vec4>{});
+            encoded.replace(offset, dense_size, legacy.str());
             { std::ofstream file(*physical, std::ios::binary); file.write(encoded.data(), encoded.size()); }
         }
         auto loaded = assets->load_asset<Mesh>(uid);
@@ -105,7 +115,13 @@ TEST_CASE("Model loading submits the final partial batch of mesh uploads", "[ren
     assets->unload_asset(model->get_uid());
     model.reset();
 
-    auto loaded = assets->load_asset<Model>(path);
+    std::shared_ptr<Model> loaded;
+    SECTION("The calling thread reads independent dependency headers in parallel") {
+        loaded = assets->load_asset<Model>(path);
+    }
+    SECTION("A pool worker can load the same dependency graph inline") {
+        loaded = EngineContext::thread_pool()->enqueue([&] { return assets->load_asset<Model>(path); }).get();
+    }
     REQUIRE(loaded);
     REQUIRE(loaded->get_slot_count() == expected.size());
     auto backend = EngineContext::rhi();
@@ -133,5 +149,40 @@ TEST_CASE("Model loading submits the final partial batch of mesh uploads", "[ren
     CHECK(std::memcmp(result, expected.data(), sizeof(expected)) == 0);
     readback->unmap();
     CHECK_FALSE(backend->check_debug_messages("batched mesh upload"));
+    test_utils::TestContext::reset();
+}
+
+TEST_CASE("A cooked model reads its mesh from a standalone asset pack", "[render_resource][asset_load][asset_pack]") {
+    test_utils::TestContext::reset();
+    auto* assets = EngineContext::asset();
+    const std::string model_path = "/Game/asset_pack/model.asset";
+    auto model = std::make_shared<Model>();
+    const std::vector<Vec3> positions{{-1, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+    const std::vector<uint32_t> indices{0, 1, 2};
+    auto mesh = Mesh::Create(positions, {}, {}, {}, indices, "Packed triangle");
+    model->add_slot(mesh, nullptr);
+    assets->save_asset(model, model_path);
+    const auto project = test_utils::TestContext::project_dir();
+    const auto pack = project / "model.assetpack";
+    REQUIRE(assets->cook_game_pack(model_path, pack));
+
+    AssetManager runtime;
+    const auto standalone = project / "packed_project";
+    runtime.init(standalone, pack);
+    REQUIRE(runtime.uses_game_pack());
+    const auto uid = runtime.get_uid_by_path(model_path);
+    REQUIRE(uid == model->get_uid());
+    const auto tasks = runtime.enqueue_load_task(uid);
+    REQUIRE(tasks.size() == 2);
+    const auto loaded_mesh = std::dynamic_pointer_cast<Mesh>(tasks.front().get());
+    REQUIRE(loaded_mesh);
+    CHECK(loaded_mesh->get_uid() == mesh->get_uid());
+    CHECK(loaded_mesh->get_indices() == indices);
+    const auto& loaded_positions = loaded_mesh->get_positions();
+    REQUIRE(loaded_positions.size() == positions.size());
+    CHECK(std::memcmp(loaded_positions.data(), positions.data(), positions.size() * sizeof(Vec3)) == 0);
+    const auto loaded_model = std::dynamic_pointer_cast<Model>(tasks.back().get());
+    REQUIRE(loaded_model);
+    CHECK(loaded_model->get_uid() == uid);
     test_utils::TestContext::reset();
 }

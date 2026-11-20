@@ -55,11 +55,14 @@ void sample_memory(const char* name) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::puts("Usage: xmake run sun_temple <source-directory> [--reimport] [--capture <png-path>] [--frames N] [--benchmark] [--benchmark-lite] [--profile] [--profile-probes] [--profile-output <json-path>] [--bloom] [--gpu-driven] [--verbose]");
+        std::puts("Usage: xmake run sun_temple <source-directory> [--project <directory>] [--reimport] [--cook] [--loose] [--capture <png-path>] [--frames N] [--benchmark] [--benchmark-lite] [--profile] [--profile-probes] [--profile-output <json-path>] [--bloom] [--gpu-driven] [--verbose]");
         return 1;
     }
     std::filesystem::path source_dir = argv[1];
+    auto project_dir = utils::get_engine_path() / "game";
     bool reimport = false;
+    bool cook = false;
+    bool loose = false;
     bool verbose = false;
     bool benchmark_enabled = false;
     bool benchmark_lite = false;
@@ -72,7 +75,10 @@ int main(int argc, char** argv) {
     int max_frames = 0;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--reimport") reimport = true;
+        if (arg == "--project" && i + 1 < argc) project_dir = argv[++i];
+        else if (arg == "--reimport") reimport = true;
+        else if (arg == "--cook") cook = true;
+        else if (arg == "--loose") loose = true;
         else if (arg == "--verbose") verbose = true;
         else if (arg == "--benchmark") benchmark_enabled = true;
         else if (arg == "--benchmark-lite") benchmark_lite = true;
@@ -94,6 +100,19 @@ int main(int argc, char** argv) {
     }
     std::bitset<8> mode;
     mode.set(EngineContext::StartMode::Asset);
+    const auto pack_path = project_dir / "assets" / "sun_temple" / "scene.assetpack";
+    const auto loose_scene_path = pack_path.parent_path() / "scene.asset";
+    if (cook && !reimport) {
+        EngineContext::init(mode);
+        if (!verbose) Log::set_min_log_level(1);
+        auto* assets = EngineContext::asset();
+        assets->init(project_dir);
+        const bool cooked = assets->cook_game_pack(sun_temple::scene_path, pack_path);
+        if (cooked) std::printf("Cooked Sun Temple asset pack: %s\n", pack_path.string().c_str());
+        else std::fprintf(stderr, "Could not cook Sun Temple asset pack: %s\n", pack_path.string().c_str());
+        EngineContext::exit();
+        return cooked ? 0 : 1;
+    }
     mode.set(EngineContext::StartMode::Window);
     mode.set(EngineContext::StartMode::Render);
     if (!capture_path.empty()) mode.set(EngineContext::StartMode::HiddenWindow);
@@ -115,13 +134,27 @@ int main(int argc, char** argv) {
     ProfileProbe::set_enabled(profile_probes);
     if (profile_enabled) profile.set_metadata("profile_probes", profile_probes ? "frame 30" : "disabled");
     if (profile_enabled) profile.set_metadata("pipeline_statistics", "all captured frames");
+    const auto startup = profile.begin_operation("StartupToFirstFrame");
     const auto engine_init = profile.begin_operation("EngineInit");
-    EngineContext::init(mode);
+    {
+        ProfileContextScope scope(engine_init.context);
+        EngineContext::init(mode);
+    }
     profile.end_operation(engine_init);
     if (profile_enabled) profile.set_metadata("rhi_debug", EngineContext::rhi()->get_backend_info().enable_debug ? "enabled" : "disabled");
     if (!verbose) Log::set_min_log_level(1);
     auto* assets = EngineContext::asset();
-    assets->init((utils::get_engine_path() / "game").string());
+    const auto asset_index = profile.begin_operation("AssetIndex");
+    {
+        ProfileContextScope scope(asset_index.context);
+        const bool use_pack = !reimport && !loose && std::filesystem::is_regular_file(pack_path) &&
+            (!std::filesystem::exists(loose_scene_path) ||
+                std::filesystem::last_write_time(loose_scene_path) <= std::filesystem::last_write_time(pack_path));
+        assets->init(project_dir, use_pack ? pack_path : std::filesystem::path{});
+    }
+    profile.end_operation(asset_index);
+    const bool packed = assets->uses_game_pack();
+    const bool can_save_scene = !packed || std::filesystem::exists(loose_scene_path);
     auto* renderer = EngineContext::render_system();
     renderer->set_show_ui(false);
     renderer->bloom_settings_.enabled = bloom_enabled;
@@ -136,14 +169,20 @@ int main(int argc, char** argv) {
         {
         ProfileContextScope loading_scope(loading.context);
         auto scene_physical_path = assets->get_physical_path(sun_temple::scene_path);
-        if (!reimport && scene_physical_path && std::filesystem::exists(*scene_physical_path)) {
-            profile.set_metadata("load_mode", "native asset");
+        if (!reimport && (packed || (scene_physical_path && std::filesystem::exists(*scene_physical_path)))) {
+            profile.set_metadata("load_mode", packed ? "asset pack" : "native asset");
             scene = assets->load_asset<Scene>(sun_temple::scene_path);
         } else if (std::filesystem::is_regular_file(source_dir / "SunTemple.fbx")) {
             std::printf("Importing Sun Temple from %s\n", source_dir.string().c_str());
             profile.set_metadata("load_mode", "import");
             scene = sun_temple::import_scene(source_dir);
-            if (scene) assets->save_asset(scene, sun_temple::scene_path);
+            if (scene) {
+                assets->save_asset(scene, sun_temple::scene_path);
+                if (!assets->cook_game_pack(sun_temple::scene_path, pack_path)) {
+                    std::fprintf(stderr, "Could not cook Sun Temple asset pack: %s\n", pack_path.string().c_str());
+                    if (cook) result = 1;
+                }
+            }
         } else {
             std::fprintf(stderr, "SunTemple.fbx is missing from %s. See docs/sun_temple.md for download and import instructions.\n",
                 source_dir.string().c_str());
@@ -160,8 +199,8 @@ int main(int argc, char** argv) {
             const auto renderers = scene->get_components<MeshRendererComponent>();
             size_t mesh_count = 0;
             for (auto* component : renderers) mesh_count += component->get_submesh_count();
-            std::printf("Sun Temple ready: %zu mesh instances in %zu entities. WASD: move; RMB: look; Space/Ctrl: up/down; Ctrl+S: save.\n",
-                mesh_count, renderers.size());
+            std::printf("Sun Temple ready: %zu mesh instances in %zu entities. WASD: move; RMB: look; Space/Ctrl: up/down.%s\n",
+                mesh_count, renderers.size(), can_save_scene ? " Ctrl+S: save." : "");
             EngineContext::world()->set_active_scene(scene, sun_temple::scene_path);
             auto* camera = scene->get_camera();
             if (camera) camera->set_input_smoothing(0.06f);
@@ -179,7 +218,7 @@ int main(int argc, char** argv) {
                 const float delta_time = std::chrono::duration<float>(now - last).count();
                 last = now;
                 Input::get_instance().tick();
-                if (Input::get_instance().is_key_down(Key::LeftControl) && Input::get_instance().is_key_pressed(Key::S)) {
+                if (can_save_scene && Input::get_instance().is_key_down(Key::LeftControl) && Input::get_instance().is_key_pressed(Key::S)) {
                     EngineContext::world()->save_active_scene();
                 }
                 EngineContext::world()->tick(delta_time);
@@ -194,6 +233,7 @@ int main(int argc, char** argv) {
                     if (frames == 1) {
                         if (!EngineContext::wait_for_render()) { result = 1; break; }
                         profile.end_operation(first_frame);
+                        profile.end_operation(startup);
                         sample_memory("FirstFrameReady");
                     }
                 }

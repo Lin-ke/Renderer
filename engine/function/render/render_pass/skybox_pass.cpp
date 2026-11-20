@@ -62,9 +62,9 @@ void SkyboxPass::create_shaders() {
     if (!backend) return;
     
     // Load vertex shader
-    auto vs_code = ShaderUtils::load_or_compile("skybox_vs.cso", nullptr, "VSMain", "vs_5_0");
+    auto vs_code = ShaderUtils::load_builtin_shader("skybox", "VSMain");
     if (vs_code.empty()) {
-        ERR(LogSkyboxPass, "Failed to load/compile skybox vertex shader");
+        ERR(LogSkyboxPass, "Failed to load skybox vertex shader");
         return;
     }
     
@@ -83,9 +83,9 @@ void SkyboxPass::create_shaders() {
     vertex_shader_->shader_ = vs;
     
     // Load fragment shader
-    auto ps_code = ShaderUtils::load_or_compile("skybox_ps.cso", nullptr, "PSMain", "ps_5_0");
+    auto ps_code = ShaderUtils::load_builtin_shader("skybox", "PSMain");
     if (ps_code.empty()) {
-        ERR(LogSkyboxPass, "Failed to load/compile skybox fragment shader");
+        ERR(LogSkyboxPass, "Failed to load skybox fragment shader");
         return;
     }
     

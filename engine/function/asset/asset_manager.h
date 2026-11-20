@@ -13,6 +13,9 @@
 
 DECLARE_LOG_TAG(LogAsset);
 
+class AssetPack;
+struct AssetPackEntry;
+
 /**
  * @brief Manages the lifecycle, loading, and saving of game assets.
  * 
@@ -31,7 +34,9 @@ public:
      * @brief Initializes the asset manager with the project's root content directory.
      * Scans the directory to build the UID-to-Path mapping.
      */
-    void init(const std::filesystem::path &game_path);
+    void init(const std::filesystem::path& game_path, const std::filesystem::path& game_pack = {});
+    bool uses_game_pack() const { return static_cast<bool>(game_pack_); }
+    bool cook_game_pack(const std::string& root_path, const std::filesystem::path& output);
     
     /**
      * @brief Periodic update function (e.g., for garbage collection or task management).
@@ -147,7 +152,9 @@ private:
     
     // --- Internal Workers ---
 
-    void initialize_loaded_asset(const AssetRef& asset);
+    void initialize_loaded_asset(const AssetRef& asset, bool wait_for_initialization = true);
+    void initialize_upload_batch(const std::vector<AssetRef>& ready);
+    static bool is_ready_for_upload(const AssetRef& asset);
 
     /**
      * @brief Performs the actual serialization to disk.
@@ -159,8 +166,6 @@ private:
      */
     AssetDeps peek_asset_deps(const std::filesystem::path& path);
 
-    // Recursive collectors for dependencies
-    void collect_dependencies_recursive(UID uid, std::vector<UID>& sorted_uids, std::unordered_set<UID>& visited_uids);
     void collect_save_dependencies_recursive(AssetRef asset, std::vector<AssetRef>& sorted_assets, 
         std::unordered_set<UID>& visited_uids, std::unordered_set<UID>& visiting);
 
@@ -170,7 +175,13 @@ private:
 private:
     std::unordered_map<UID, AssetRef> assets_; ///< Cache of loaded assets.
     struct LoadTask;
+    struct LoadGraph;
+    std::shared_ptr<LoadGraph> begin_load(UID uid, bool prepare_uploads);
+    AssetRef read_load_payload(const UID& uid, const std::filesystem::path& path, bool prepare_uploads);
+    const AssetPackEntry* find_packed_asset(const UID& uid) const;
     std::unordered_map<UID, std::shared_ptr<LoadTask>> pending_assets_;
+    std::vector<std::shared_future<void>> active_loads_;
+    std::shared_ptr<const AssetPack> game_pack_;
 
     // Path Mappings
     std::unordered_map<std::string, UID> path_to_uid_;

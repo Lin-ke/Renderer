@@ -70,9 +70,8 @@ namespace Utils {
     // Reading this directly avoids per-element archive dispatch and temporary
     // string allocations; JSON and all saved archive bytes remain unchanged.
     template<typename T>
-    void load_compact_vector(cereal::BinaryInputArchive& ar, std::vector<T>& values, int components) {
-        cereal::size_type count = 0;
-        ar.loadBinary(&count, sizeof(count));
+    void load_compact_vector_elements(cereal::BinaryInputArchive& ar, std::vector<T>& values,
+        int components, cereal::size_type count) {
         values.resize(static_cast<size_t>(count));
         std::array<char, 256> compact;
         std::string extended;
@@ -88,6 +87,13 @@ namespace Utils {
                 from_compact_string(extended, value, components);
             }
         }
+    }
+
+    template<typename T>
+    void load_compact_vector(cereal::BinaryInputArchive& ar, std::vector<T>& values, int components) {
+        cereal::size_type count = 0;
+        ar.loadBinary(&count, sizeof(count));
+        load_compact_vector_elements(ar, values, components, count);
     }
 }
 

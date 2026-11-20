@@ -254,8 +254,11 @@ public:
     std::array<RHIRenderPassRef, FRAMES_IN_FLIGHT> swapchain_render_passes_;
     bool swapchain_views_initialized_ = false;
 
+    static constexpr size_t MAX_RECORDING_BATCHES = 4;
+    std::array<RHICommandListRef, MAX_RECORDING_BATCHES> recorded_batches_;
+
     struct PerFrameCommonResource {
-        std::array<RHICommandContextRef, 4> commands;
+        std::array<RHICommandContextRef, MAX_RECORDING_BATCHES> commands;
         RHISemaphoreRef start_semaphore;
         RHISemaphoreRef finish_semaphore;
         RHIFenceRef fence;

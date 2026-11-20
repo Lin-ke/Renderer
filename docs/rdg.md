@@ -4,6 +4,8 @@
 
 在线程化帧循环里，Game Thread 生成 `RenderPacket`，Render Thread 构图并编译。Device Thread 绑定 BackBuffer 等资源，调用 `prepare_pipeline()`，按拓扑顺序正向规划纹理子资源和 Buffer 状态，并串行展开回调、捕获描述符快照。随后 Device 和录制 worker 各用独立 CommandContext 并行录制，Device 按计划顺序一次提交到 graphics queue，最后 Present。`RDGPassContext::frame_slot` 标识帧资源槽。
 
+CPU 命令列表由 Device 跨帧复用。录制时，命令对象从列表自己的 `memory::LinearArena` 按类型对齐分配。回放结束后析构命令并重置分配位置，保留已经申请的页供下一批使用。原生命令上下文和 GPU 资源继续由各自的提交 fence 保护。
+
 帧录制上下文不执行绑定或拷贝的隐式转换。Pass 必须声明它实际使用的纹理、顶点、索引、Storage 和间接 Buffer；绘制时动态选择的纹理可以用 `.sample()` 声明，不占用固定描述符槽。CPU 可见常量由描述符快照捕获，不是图内 GPU 写入。未声明的访问以及手工 barrier 会在提交前报错。图内 mip 生成需要逐 mip 声明，不能调用 Immediate mip 生成路径。
 
 资产上传由 Device 先提交，纹理以可读状态交给帧图，上传 staging 由提交 fence 保活。不需要为首次采样等待 GPU 完成；上传与采样由同一 GPU queue 排序。`import()` 本身不做同步，声明的初始状态必须和交接状态一致。用 `set_texture_final_state()` 明确约定图末交接，例如 BackBuffer 返回 `PRESENT`。

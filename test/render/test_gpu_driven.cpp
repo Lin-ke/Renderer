@@ -8,11 +8,12 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <numeric>
 #include <thread>
 
 namespace {
 
-render::DrawBatch rectangle(bool padded, float x, const Vec4& color, uint32_t object_id) {
+render::DrawBatch rectangle(bool padded, float x, const Vec4& color, uint32_t object_id, bool standalone = false) {
     auto backend = EngineContext::rhi();
     const float half_x = padded ? 0.25f : 0.1875f;
     const float half_y = padded ? 0.125f : 0.1875f;
@@ -24,8 +25,9 @@ render::DrawBatch rectangle(bool padded, float x, const Vec4& color, uint32_t ob
     const uint32_t base = padded ? 1 : 0;
     for (auto index : {0u,1u,2u,0u,2u,3u}) indices.push_back(base + index);
     render::DrawBatch batch;
+    const ResourceType extra_flags = standalone ? RESOURCE_TYPE_RW_BUFFER : RESOURCE_TYPE_BUFFER;
     batch.vertex_buffer = backend->create_static_buffer({.size = positions.size() * sizeof(Vec3), .stride = sizeof(Vec3),
-        .type = RESOURCE_TYPE_VERTEX_BUFFER | RESOURCE_TYPE_BUFFER}, positions.data());
+        .type = RESOURCE_TYPE_VERTEX_BUFFER | extra_flags}, positions.data());
     batch.index_buffer = backend->create_static_buffer({.size = indices.size() * sizeof(uint32_t), .stride = sizeof(uint32_t),
         .type = RESOURCE_TYPE_INDEX_BUFFER | RESOURCE_TYPE_BUFFER}, indices.data());
     batch.index_count = 6; batch.index_offset = padded ? 3 : 0; batch.object_id = object_id;
@@ -55,7 +57,11 @@ TEST_CASE("GPU Scene culls and draws multiple geometries across in-flight frames
         REQUIRE(pass.init());
         const auto left = rectangle(false,-0.5f,Vec4(1,0,0,1),101);
         const auto right = rectangle(true,0.5f,Vec4(0,1,0,1),902);
-        REQUIRE((left.vertex_buffer && left.index_buffer && right.vertex_buffer && right.index_buffer));
+        const auto separate = rectangle(true,0.5f,Vec4(0,1,0,1),902,true);
+        REQUIRE((left.vertex_buffer && left.index_buffer && right.vertex_buffer && right.index_buffer &&
+            separate.vertex_buffer && separate.index_buffer));
+        CHECK(left.vertex_buffer->get_backing_buffer() == right.vertex_buffer->get_backing_buffer());
+        CHECK(left.vertex_buffer->get_buffer_offset() != right.vertex_buffer->get_buffer_offset());
         auto hidden = left; hidden.model_matrix.m[3][0] = 3;
         auto blue_left = left;
         auto blue_material = std::make_shared<render::DrawMaterial>();
@@ -64,7 +70,7 @@ TEST_CASE("GPU Scene culls and draws multiple geometries across in-flight frames
         struct Frame {
             std::vector<render::DrawBatch> candidates;
             std::vector<Region> regions;
-            uint32_t expected_count = 0, count = UINT32_MAX;
+            uint32_t expected_count = 0, count = UINT32_MAX, count_slots = 1;
             Mat4 view_projection = Mat4::Identity();
             std::unique_ptr<RDGBuilder> graph;
             std::shared_ptr<render::GpuSceneFrame> scene;
@@ -77,7 +83,7 @@ TEST_CASE("GPU Scene culls and draws multiple geometries across in-flight frames
             std::vector<uint8_t> pixels;
             bool compiled = false, recorded = false, read_back = false;
         };
-        std::array<Frame,10> frames;
+        std::array<Frame,11> frames;
         const Region left_red{10,26,22,38,red}, right_green{40,28,56,36,green}, left_blue{10,26,22,38,blue};
         frames[0].candidates = {hidden,left,right}; frames[0].regions = {left_red,right_green};
         frames[1].candidates = {right,blue_left}; frames[1].regions = {left_blue,right_green};
@@ -102,6 +108,8 @@ TEST_CASE("GPU Scene culls and draws multiple geometries across in-flight frames
         frames[8].candidates = {near_left,far_left}; frames[8].regions = {{26,26,38,38,blue}};
         frames[8].view_projection.m[3][0] = 0.5f;
         frames[9].candidates = {right,left}; frames[9].regions = {left_red,right_green};
+        frames[10].candidates = {separate,left}; frames[10].regions = {left_red,right_green};
+        frames[10].count_slots = 2;
         for (auto& frame : frames) frame.expected_count = static_cast<uint32_t>(frame.regions.size());
         frames[8].expected_count = 2;
 
@@ -115,12 +123,13 @@ TEST_CASE("GPU Scene culls and draws multiple geometries across in-flight frames
                 auto depth = graph.create_texture("Depth").extent({64,64,1}).format(FORMAT_D32_SFLOAT).allow_depth_stencil().finish();
                 frame.scene = pass.build(graph,frame.candidates,frame.view_projection,frame.output,depth,{64,64});
                 if (!frame.scene) return;
+                const auto count_bytes = frame.count_slots * sizeof(uint32_t);
                 frame.readback = graph.create_buffer("CountReadback").import(
-                    RHIBufferInfo{.size = 4, .memory_usage = MEMORY_USAGE_GPU_TO_CPU}, RESOURCE_STATE_TRANSFER_DST).finish();
+                    RHIBufferInfo{.size = count_bytes, .memory_usage = MEMORY_USAGE_GPU_TO_CPU}, RESOURCE_STATE_TRANSFER_DST).finish();
                 const auto counter = graph.get_buffer("GpuDrawCount");
                 graph.create_copy_pass("ReadVisibleCount").read_buffer(counter).write_buffer(frame.readback)
-                    .execute([counter,output = frame.readback](RDGPassContext ctx) {
-                        ctx.command->copy_buffer(ctx.builder->resolve(counter),0,ctx.builder->resolve(output),0,4);
+                    .execute([counter,output = frame.readback,count_bytes](RDGPassContext ctx) {
+                        ctx.command->copy_buffer(ctx.builder->resolve(counter),0,ctx.builder->resolve(output),0,count_bytes);
                     }).finish();
                 frame.compiled = graph.compile();
                 frame.candidates.clear(); // Graph callbacks own the packet snapshot.
@@ -135,7 +144,8 @@ TEST_CASE("GPU Scene culls and draws multiple geometries across in-flight frames
                 if (i >= FRAMES_IN_FLIGHT) frames[i-FRAMES_IN_FLIGHT].fence->wait();
                 frame.target = backend->create_texture({.format = FORMAT_R8G8B8A8_UNORM, .extent = {64,64,1},
                     .type = RESOURCE_TYPE_TEXTURE | RESOURCE_TYPE_RENDER_TARGET});
-                frame.counter = backend->create_buffer({.size = 4, .memory_usage = MEMORY_USAGE_GPU_TO_CPU});
+                frame.counter = backend->create_buffer({.size = frame.count_slots * sizeof(uint32_t),
+                    .memory_usage = MEMORY_USAGE_GPU_TO_CPU});
                 const auto pool = backend->create_command_pool({backend->get_queue({QUEUE_TYPE_GRAPHICS,0})});
                 frame.commands = pool->create_command_list(i % 2 == 0);
                 frame.fence = backend->create_fence(true);
@@ -146,13 +156,14 @@ TEST_CASE("GPU Scene culls and draws multiple geometries across in-flight frames
                 frame.commands->begin_command();
                 frame.recorded = frame.graph->execute_compiled(frame.commands,i % FRAMES_IN_FLIGHT);
                 frame.commands->end_command(); frame.commands->execute(frame.fence);
-                frame.scene.reset(); // Submitted RHI work must retain old geometry-pool versions.
+                frame.scene.reset();
                 if (!frame.recorded) return;
             }
             for (auto& frame : frames) {
                 frame.fence->wait();
-                auto* mapped = frame.counter->map(); if (!mapped) return;
-                memcpy(&frame.count,mapped,sizeof(frame.count)); frame.counter->unmap();
+                auto* mapped = static_cast<const uint32_t*>(frame.counter->map()); if (!mapped) return;
+                frame.count = std::accumulate(mapped, mapped + frame.count_slots, 0u);
+                frame.counter->unmap();
                 frame.pixels.resize(64*64*4);
                 frame.read_back = backend->create_command_context(nullptr)->read_texture(frame.target,frame.pixels.data(),64*64*4);
             }

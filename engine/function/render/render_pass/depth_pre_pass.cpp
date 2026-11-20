@@ -36,7 +36,7 @@ void DepthPrePass::create_shaders() {
     if (!backend) return;
     
     // Load VS
-    auto vs_code = ShaderUtils::load_or_compile("depth_pass_vs.cso", nullptr, "VSMain", "vs_5_0");
+    auto vs_code = ShaderUtils::load_builtin_shader("depth_pass", "VSMain");
     if (!vs_code.empty()) {
         RHIShaderInfo info = {};
         info.entry = "VSMain";

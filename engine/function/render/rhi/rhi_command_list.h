@@ -1,9 +1,11 @@
 #pragma once
 
 #include "engine/configs.h"
+#include "engine/core/memory/linear_arena.h"
 #include "engine/function/render/rhi/rhi.h"
 #include "engine/core/utils/profile_session.h"
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -65,6 +67,7 @@ public:
     void end_command();
     void execute(RHIFenceRef fence = nullptr, RHISemaphoreRef wait_semaphore = nullptr, RHISemaphoreRef signal_semaphore = nullptr);
     void replay(const RHICommandContextRef& context);
+    void reset();
 
     void texture_barrier(const RHITextureBarrier& barrier);
     void buffer_barrier(const RHIBufferBarrier& barrier);
@@ -118,9 +121,15 @@ public:
 protected:
     friend class RDGBuilder;
     CommandListInfo info_;
+    memory::LinearArena arena_{64 * 1024, memory::Category::RenderGraph};
     std::vector<RHICommand*> commands_;
 
-    void add_command(RHICommand* command) { commands_.push_back(command); }
+    template<class Command, class... Args>
+    void add_command(Args&&... args) {
+        auto* command = arena_.create<Command>(std::forward<Args>(args)...);
+        if (!command) std::abort();
+        commands_.push_back(command);
+    }
     void clear_commands();
     BufferAccessCheck check_buffer_;
     TextureAccessCheck check_texture_;
@@ -130,6 +139,7 @@ protected:
 class RHICommandListImmediate {
 public:
     RHICommandListImmediate(const CommandListImmediateInfo& info) : info_(info) {}
+    ~RHICommandListImmediate() { clear_commands(); }
 
     void flush();
     void texture_barrier(const RHITextureBarrier& barrier);
@@ -142,25 +152,18 @@ public:
 
 protected:
     CommandListImmediateInfo info_;
+    memory::LinearArena arena_;
     std::vector<RHICommandImmediate*> commands_;
 
-    void add_command(RHICommandImmediate* command) { commands_.push_back(command); }
+    template<class Command, class... Args>
+    void add_command(Args&&... args) {
+        auto* command = arena_.create<Command>(std::forward<Args>(args)...);
+        if (!command) std::abort();
+        commands_.push_back(command);
+    }
+    void clear_commands();
 };
 using RHICommandListImmediateRef = std::shared_ptr<RHICommandListImmediate>;
-
-// Command Implementations (Inline)
-
-#define ADD_COMMAND(CommandName, ...)          \
-    do {                                       \
-        RHICommand* cmd = new CommandName(__VA_ARGS__); \
-        add_command(cmd);                      \
-    } while (0)
-
-#define ADD_COMMAND_IMMEDIATE(CommandName, ...)         \
-    do {                                                \
-        RHICommandImmediate* cmd = new CommandName(__VA_ARGS__); \
-        add_command(cmd);                               \
-    } while (0)
 
 // Struct Definitions for Commands
 
@@ -480,17 +483,24 @@ struct RHICommandImmediateGenerateMips : public RHICommandImmediate {
 
 inline void RHICommandList::begin_command() {
     if (info_.bypass) info_.context->begin_command();
-    else ADD_COMMAND(RHICommandBeginCommand);
+    else add_command<RHICommandBeginCommand>();
 }
 
 inline void RHICommandList::end_command() {
     if (info_.bypass) info_.context->end_command();
-    else ADD_COMMAND(RHICommandEndCommand);
+    else add_command<RHICommandEndCommand>();
 }
 
 inline void RHICommandList::clear_commands() {
-    for (auto* command : commands_) delete command;
+    for (auto* command : commands_) std::destroy_at(command);
     commands_.clear();
+    arena_.reset();
+}
+
+inline void RHICommandList::reset() {
+    clear_commands();
+    set_access_checks({}, {});
+    has_unplanned_commands_ = false;
 }
 
 inline void RHICommandList::replay(const RHICommandContextRef& context) {
@@ -506,27 +516,27 @@ inline void RHICommandList::execute(RHIFenceRef fence, RHISemaphoreRef wait_sema
 inline void RHICommandList::texture_barrier(const RHITextureBarrier& barrier) {
     if (uses_graph_access_checks()) { has_unplanned_commands_ = true; return; }
     if (info_.bypass) info_.context->texture_barrier(barrier);
-    else ADD_COMMAND(RHICommandTextureBarrier, barrier);
+    else add_command<RHICommandTextureBarrier>(barrier);
 }
 
 inline void RHICommandList::buffer_barrier(const RHIBufferBarrier& barrier) {
     if (uses_graph_access_checks()) { has_unplanned_commands_ = true; return; }
     if (info_.bypass) info_.context->buffer_barrier(barrier);
-    else ADD_COMMAND(RHICommandBufferBarrier, barrier);
+    else add_command<RHICommandBufferBarrier>(barrier);
 }
 
 inline void RHICommandList::copy_texture_to_buffer(RHITextureRef src, TextureSubresourceLayers src_subresource, RHIBufferRef dst, uint64_t dst_offset) {
     if (check_texture_) check_texture_(src, RESOURCE_STATE_TRANSFER_SRC, {src_subresource.aspect, src_subresource.mip_level, 1, src_subresource.base_array_layer, src_subresource.layer_count});
     if (check_buffer_) check_buffer_(dst, RESOURCE_STATE_TRANSFER_DST);
     if (info_.bypass) info_.context->copy_texture_to_buffer(src, src_subresource, dst, dst_offset);
-    else ADD_COMMAND(RHICommandCopyTextureToBuffer, src, src_subresource, dst, dst_offset);
+    else add_command<RHICommandCopyTextureToBuffer>(src, src_subresource, dst, dst_offset);
 }
 
 inline void RHICommandList::copy_buffer_to_texture(RHIBufferRef src, uint64_t src_offset, RHITextureRef dst, TextureSubresourceLayers dst_subresource) {
     if (check_buffer_) check_buffer_(src, RESOURCE_STATE_TRANSFER_SRC);
     if (check_texture_) check_texture_(dst, RESOURCE_STATE_TRANSFER_DST, {dst_subresource.aspect, dst_subresource.mip_level, 1, dst_subresource.base_array_layer, dst_subresource.layer_count});
     if (info_.bypass) info_.context->copy_buffer_to_texture(src, src_offset, dst, dst_subresource);
-    else ADD_COMMAND(RHICommandCopyBufferToTexture, src, src_offset, dst, dst_subresource);
+    else add_command<RHICommandCopyBufferToTexture>(src, src_offset, dst, dst_subresource);
 }
 
 inline void RHICommandList::copy_buffer(RHIBufferRef src, uint64_t src_offset, RHIBufferRef dst, uint64_t dst_offset, uint64_t size) {
@@ -535,7 +545,7 @@ inline void RHICommandList::copy_buffer(RHIBufferRef src, uint64_t src_offset, R
         check_buffer_(dst, RESOURCE_STATE_TRANSFER_DST);
     }
     if (info_.bypass) info_.context->copy_buffer(src, src_offset, dst, dst_offset, size);
-    else ADD_COMMAND(RHICommandCopyBuffer, src, src_offset, dst, dst_offset, size);
+    else add_command<RHICommandCopyBuffer>(src, src_offset, dst, dst_offset, size);
 }
 
 inline void RHICommandList::copy_texture(RHITextureRef src, TextureSubresourceLayers src_subresource, RHITextureRef dst, TextureSubresourceLayers dst_subresource) {
@@ -544,23 +554,23 @@ inline void RHICommandList::copy_texture(RHITextureRef src, TextureSubresourceLa
         check_texture_(dst, RESOURCE_STATE_TRANSFER_DST, {dst_subresource.aspect, dst_subresource.mip_level, 1, dst_subresource.base_array_layer, dst_subresource.layer_count});
     }
     if (info_.bypass) info_.context->copy_texture(src, src_subresource, dst, dst_subresource);
-    else ADD_COMMAND(RHICommandCopyTexture, src, src_subresource, dst, dst_subresource);
+    else add_command<RHICommandCopyTexture>(src, src_subresource, dst, dst_subresource);
 }
 
 inline void RHICommandList::generate_mips(RHITextureRef src) {
     if (uses_graph_access_checks()) { has_unplanned_commands_ = true; return; }
     if (info_.bypass) info_.context->generate_mips(src);
-    else ADD_COMMAND(RHICommandGenerateMips, src);
+    else add_command<RHICommandGenerateMips>(src);
 }
 
 inline void RHICommandList::push_event(const std::string& name, Color3 color) {
     if (info_.bypass) info_.context->push_event(name, color);
-    else ADD_COMMAND(RHICommandPushEvent, name, color);
+    else add_command<RHICommandPushEvent>(name, color);
 }
 
 inline void RHICommandList::pop_event() {
     if (info_.bypass) info_.context->pop_event();
-    else ADD_COMMAND(RHICommandPopEvent);
+    else add_command<RHICommandPopEvent>();
 }
 
 inline void RHICommandList::gpu_timestamp_begin_frame() {
@@ -573,62 +583,62 @@ inline void RHICommandList::gpu_timestamp_end_frame() {
 
 inline void RHICommandList::gpu_timestamp_begin(const std::string& name) {
     if (info_.bypass) info_.context->gpu_timestamp_begin(name);
-    else ADD_COMMAND(RHICommandBeginTimestamp, name);
+    else add_command<RHICommandBeginTimestamp>(name);
 }
 
 inline void RHICommandList::gpu_timestamp_end() {
     if (info_.bypass) info_.context->gpu_timestamp_end();
-    else ADD_COMMAND(RHICommandEndTimestamp);
+    else add_command<RHICommandEndTimestamp>();
 }
 
 inline void RHICommandList::begin_render_pass(RHIRenderPassRef render_pass) {
     if (info_.bypass) info_.context->begin_render_pass(render_pass);
-    else ADD_COMMAND(RHICommandBeginRenderPass, render_pass);
+    else add_command<RHICommandBeginRenderPass>(render_pass);
 }
 
 inline void RHICommandList::end_render_pass() {
     if (info_.bypass) info_.context->end_render_pass();
-    else ADD_COMMAND(RHICommandEndRenderPass);
+    else add_command<RHICommandEndRenderPass>();
 }
 
 inline void RHICommandList::set_viewport(Offset2D min, Offset2D max) {
     if (info_.bypass) info_.context->set_viewport(min, max);
-    else ADD_COMMAND(RHICommandSetViewport, min, max);
+    else add_command<RHICommandSetViewport>(min, max);
 }
 
 inline void RHICommandList::set_scissor(Offset2D min, Offset2D max) {
     if (info_.bypass) info_.context->set_scissor(min, max);
-    else ADD_COMMAND(RHICommandSetScissor, min, max);
+    else add_command<RHICommandSetScissor>(min, max);
 }
 
 inline void RHICommandList::set_depth_bias(float constant_bias, float slope_bias, float clamp_bias) {
     if (info_.bypass) info_.context->set_depth_bias(constant_bias, slope_bias, clamp_bias);
-    else ADD_COMMAND(RHICommandSetDepthBias, constant_bias, slope_bias, clamp_bias);
+    else add_command<RHICommandSetDepthBias>(constant_bias, slope_bias, clamp_bias);
 }
 
 inline void RHICommandList::set_line_width(float width) {
     if (info_.bypass) info_.context->set_line_width(width);
-    else ADD_COMMAND(RHICommandSetLineWidth, width);
+    else add_command<RHICommandSetLineWidth>(width);
 }
 
 inline void RHICommandList::set_graphics_pipeline(RHIGraphicsPipelineRef graphics_pipeline) {
     if (info_.bypass) info_.context->set_graphics_pipeline(graphics_pipeline);
-    else ADD_COMMAND(RHICommandSetGraphicsPipeline, graphics_pipeline);
+    else add_command<RHICommandSetGraphicsPipeline>(graphics_pipeline);
 }
 
 inline void RHICommandList::set_compute_pipeline(RHIComputePipelineRef compute_pipeline) {
     if (info_.bypass) info_.context->set_compute_pipeline(compute_pipeline);
-    else ADD_COMMAND(RHICommandSetComputePipeline, compute_pipeline);
+    else add_command<RHICommandSetComputePipeline>(compute_pipeline);
 }
 
 inline void RHICommandList::set_ray_tracing_pipeline(RHIRayTracingPipelineRef ray_tracing_pipeline) {
     if (info_.bypass) info_.context->set_ray_tracing_pipeline(ray_tracing_pipeline);
-    else ADD_COMMAND(RHICommandSetRayTracingPipeline, ray_tracing_pipeline);
+    else add_command<RHICommandSetRayTracingPipeline>(ray_tracing_pipeline);
 }
 
 inline void RHICommandList::push_constants(void* data, uint16_t size, ShaderFrequency frequency) {
     if (info_.bypass) info_.context->push_constants(data, size, frequency);
-    else ADD_COMMAND(RHICommandPushConstants, data, size, frequency);
+    else add_command<RHICommandPushConstants>(data, size, frequency);
 }
 
 inline void RHICommandList::bind_descriptor_set(RHIDescriptorSetRef descriptor, uint32_t set) {
@@ -648,57 +658,57 @@ inline void RHICommandList::bind_descriptor_set(RHIDescriptorSetRef descriptor, 
         }
     }
     if (info_.bypass) info_.context->bind_descriptor_set(descriptor, set);
-    else ADD_COMMAND(RHICommandBindDescriptorSet, descriptor->snapshot(), set);
+    else add_command<RHICommandBindDescriptorSet>(descriptor->snapshot(), set);
 }
 
 inline void RHICommandList::bind_vertex_buffer(RHIBufferRef vertex_buffer, uint32_t stream_index, uint32_t offset) {
     if (check_buffer_) check_buffer_(vertex_buffer, RESOURCE_STATE_VERTEX_BUFFER);
     if (info_.bypass) info_.context->bind_vertex_buffer(vertex_buffer, stream_index, offset);
-    else ADD_COMMAND(RHICommandBindVertexBuffer, vertex_buffer, stream_index, offset);
+    else add_command<RHICommandBindVertexBuffer>(vertex_buffer, stream_index, offset);
 }
 
 inline void RHICommandList::bind_index_buffer(RHIBufferRef index_buffer, uint32_t offset) {
     if (check_buffer_) check_buffer_(index_buffer, RESOURCE_STATE_INDEX_BUFFER);
     if (info_.bypass) info_.context->bind_index_buffer(index_buffer, offset);
-    else ADD_COMMAND(RHICommandBindIndexBuffer, index_buffer, offset);
+    else add_command<RHICommandBindIndexBuffer>(index_buffer, offset);
 }
 
 inline void RHICommandList::dispatch(uint32_t group_count_x, uint32_t group_count_y, uint32_t group_count_z) {
     if (info_.bypass) info_.context->dispatch(group_count_x, group_count_y, group_count_z);
-    else ADD_COMMAND(RHICommandDispatch, group_count_x, group_count_y, group_count_z);
+    else add_command<RHICommandDispatch>(group_count_x, group_count_y, group_count_z);
 }
 
 inline void RHICommandList::dispatch_indirect(RHIBufferRef argument_buffer, uint32_t argument_offset) {
     if (check_buffer_) check_buffer_(argument_buffer, RESOURCE_STATE_INDIRECT_ARGUMENT);
     if (info_.bypass) info_.context->dispatch_indirect(argument_buffer, argument_offset);
-    else ADD_COMMAND(RHICommandDispatchIndirect, argument_buffer, argument_offset);
+    else add_command<RHICommandDispatchIndirect>(argument_buffer, argument_offset);
 }
 
 inline void RHICommandList::trace_rays(uint32_t group_count_x, uint32_t group_count_y, uint32_t group_count_z) {
     if (info_.bypass) info_.context->trace_rays(group_count_x, group_count_y, group_count_z);
-    else ADD_COMMAND(RHICommandTraceRays, group_count_x, group_count_y, group_count_z);
+    else add_command<RHICommandTraceRays>(group_count_x, group_count_y, group_count_z);
 }
 
 inline void RHICommandList::draw(uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex, uint32_t first_instance) {
     if (info_.bypass) info_.context->draw(vertex_count, instance_count, first_vertex, first_instance);
-    else ADD_COMMAND(RHICommandDraw, vertex_count, instance_count, first_vertex, first_instance);
+    else add_command<RHICommandDraw>(vertex_count, instance_count, first_vertex, first_instance);
 }
 
 inline void RHICommandList::draw_indexed(uint32_t index_count, uint32_t instance_count, uint32_t first_index, uint32_t vertex_offset, uint32_t first_instance) {
     if (info_.bypass) info_.context->draw_indexed(index_count, instance_count, first_index, vertex_offset, first_instance);
-    else ADD_COMMAND(RHICommandDrawIndexed, index_count, instance_count, first_index, vertex_offset, first_instance);
+    else add_command<RHICommandDrawIndexed>(index_count, instance_count, first_index, vertex_offset, first_instance);
 }
 
 inline void RHICommandList::draw_indirect(RHIBufferRef argument_buffer, uint32_t offset, uint32_t draw_count) {
     if (check_buffer_) check_buffer_(argument_buffer, RESOURCE_STATE_INDIRECT_ARGUMENT);
     if (info_.bypass) info_.context->draw_indirect(argument_buffer, offset, draw_count);
-    else ADD_COMMAND(RHICommandDrawIndirect, argument_buffer, offset, draw_count);
+    else add_command<RHICommandDrawIndirect>(argument_buffer, offset, draw_count);
 }
 
 inline void RHICommandList::draw_indexed_indirect(RHIBufferRef argument_buffer, uint32_t offset, uint32_t draw_count) {
     if (check_buffer_) check_buffer_(argument_buffer, RESOURCE_STATE_INDIRECT_ARGUMENT);
     if (info_.bypass) info_.context->draw_indexed_indirect(argument_buffer, offset, draw_count);
-    else ADD_COMMAND(RHICommandDrawIndexedIndirect, argument_buffer, offset, draw_count);
+    else add_command<RHICommandDrawIndexedIndirect>(argument_buffer, offset, draw_count);
 }
 
 inline void RHICommandList::draw_indirect(const RHIIndirectDrawInfo& info) {
@@ -707,7 +717,7 @@ inline void RHICommandList::draw_indirect(const RHIIndirectDrawInfo& info) {
         check_buffer_(info.count_buffer, RESOURCE_STATE_INDIRECT_ARGUMENT);
     }
     if (info_.bypass) info_.context->draw_indirect(info);
-    else ADD_COMMAND(RHICommandDrawIndirectInfo, info);
+    else add_command<RHICommandDrawIndirectInfo>(info);
 }
 
 inline void RHICommandList::draw_indexed_indirect(const RHIIndirectDrawInfo& info) {
@@ -716,54 +726,57 @@ inline void RHICommandList::draw_indexed_indirect(const RHIIndirectDrawInfo& inf
         check_buffer_(info.count_buffer, RESOURCE_STATE_INDIRECT_ARGUMENT);
     }
     if (info_.bypass) info_.context->draw_indexed_indirect(info);
-    else ADD_COMMAND(RHICommandDrawIndexedIndirectInfo, info);
+    else add_command<RHICommandDrawIndexedIndirectInfo>(info);
 }
 
 inline void RHICommandList::imgui_create_fonts_texture() {
     if (info_.bypass) info_.context->imgui_create_fonts_texture();
-    else ADD_COMMAND(RHICommandImGuiCreateFontsTexture);
+    else add_command<RHICommandImGuiCreateFontsTexture>();
 }
 
 inline void RHICommandList::imgui_render_draw_data(std::shared_ptr<ImDrawData> draw_data) {
     if (info_.bypass) info_.context->imgui_render_draw_data(draw_data.get());
-    else ADD_COMMAND(RHICommandImGuiRenderDrawData, std::move(draw_data));
+    else add_command<RHICommandImGuiRenderDrawData>(std::move(draw_data));
 }
 
 // RHICommandListImmediate Implementation
 
 inline void RHICommandListImmediate::flush() {
-    for (auto* cmd : commands_) {
-        cmd->execute(info_.context);
-        delete cmd;
-    }
-    commands_.clear();
+    for (auto* command : commands_) command->execute(info_.context);
+    clear_commands();
     info_.context->flush();
 }
 
+inline void RHICommandListImmediate::clear_commands() {
+    for (auto* command : commands_) std::destroy_at(command);
+    commands_.clear();
+    arena_.reset();
+}
+
 inline void RHICommandListImmediate::texture_barrier(const RHITextureBarrier& barrier) {
-    ADD_COMMAND_IMMEDIATE(RHICommandImmediateTextureBarrier, barrier);
+    add_command<RHICommandImmediateTextureBarrier>(barrier);
 }
 
 inline void RHICommandListImmediate::buffer_barrier(const RHIBufferBarrier& barrier) {
-    ADD_COMMAND_IMMEDIATE(RHICommandImmediateBufferBarrier, barrier);
+    add_command<RHICommandImmediateBufferBarrier>(barrier);
 }
 
 inline void RHICommandListImmediate::copy_texture_to_buffer(RHITextureRef src, TextureSubresourceLayers src_subresource, RHIBufferRef dst, uint64_t dst_offset) {
-    ADD_COMMAND_IMMEDIATE(RHICommandImmediateCopyTextureToBuffer, src, src_subresource, dst, dst_offset);
+    add_command<RHICommandImmediateCopyTextureToBuffer>(src, src_subresource, dst, dst_offset);
 }
 
 inline void RHICommandListImmediate::copy_buffer_to_texture(RHIBufferRef src, uint64_t src_offset, RHITextureRef dst, TextureSubresourceLayers dst_subresource) {
-    ADD_COMMAND_IMMEDIATE(RHICommandImmediateCopyBufferToTexture, src, src_offset, dst, dst_subresource);
+    add_command<RHICommandImmediateCopyBufferToTexture>(src, src_offset, dst, dst_subresource);
 }
 
 inline void RHICommandListImmediate::copy_buffer(RHIBufferRef src, uint64_t src_offset, RHIBufferRef dst, uint64_t dst_offset, uint64_t size) {
-    ADD_COMMAND_IMMEDIATE(RHICommandImmediateCopyBuffer, src, src_offset, dst, dst_offset, size);
+    add_command<RHICommandImmediateCopyBuffer>(src, src_offset, dst, dst_offset, size);
 }
 
 inline void RHICommandListImmediate::copy_texture(RHITextureRef src, TextureSubresourceLayers src_subresource, RHITextureRef dst, TextureSubresourceLayers dst_subresource) {
-    ADD_COMMAND_IMMEDIATE(RHICommandImmediateCopyTexture, src, src_subresource, dst, dst_subresource);
+    add_command<RHICommandImmediateCopyTexture>(src, src_subresource, dst, dst_subresource);
 }
 
 inline void RHICommandListImmediate::generate_mips(RHITextureRef src) {
-    ADD_COMMAND_IMMEDIATE(RHICommandImmediateGenerateMips, src);
+    add_command<RHICommandImmediateGenerateMips>(src);
 }

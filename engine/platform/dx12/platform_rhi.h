@@ -17,6 +17,7 @@
 #include <atomic>
 #include <mutex>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <functional>
@@ -144,9 +145,15 @@ public:
     void* raw_handle() override final { return nullptr; }
 };
 
+struct DX12GeometryPage {
+    std::shared_ptr<DX12Buffer> buffer;
+    uint64_t used_bytes = 0;
+};
+
 class DX12Buffer : public RHIBuffer {
 public:
     DX12Buffer(const RHIBufferInfo& info, std::shared_ptr<DX12Backend> backend);
+    DX12Buffer(const RHIBufferInfo& info, std::shared_ptr<DX12GeometryPage> page, uint64_t offset);
     ~DX12Buffer() override;
 
     bool init() override final;
@@ -154,12 +161,14 @@ public:
     void unmap() override final;
     void unmap_written_range(uint64_t offset, uint64_t size) override final;
     std::vector<uint8_t> snapshot_data() const override { return cpu_shadow_; }
+    RHIBufferRef get_backing_buffer() const override final { return geometry_page_ ? geometry_page_->buffer : nullptr; }
+    uint64_t get_buffer_offset() const override final { return buffer_offset_; }
     const std::vector<uint8_t>& get_cpu_data() const { return cpu_shadow_; }
     void complete_readback(std::vector<uint8_t> data) { cpu_shadow_ = std::move(data); }
     void destroy() override final;
-    void* raw_handle() override final { return resource_.Get(); }
+    void* raw_handle() override final { return get_resource(); }
 
-    ID3D12Resource* get_resource() const { return resource_.Get(); }
+    ID3D12Resource* get_resource() const { return geometry_page_ ? geometry_page_->buffer->get_resource() : resource_.Get(); }
     D3D12_GPU_VIRTUAL_ADDRESS get_current_gpu_address() const { return current_gpu_address_; }
 
     D3D12_RESOURCE_STATES get_state() const { return state_; }
@@ -168,6 +177,8 @@ public:
 
 private:
     DX12Allocation resource_;
+    std::shared_ptr<DX12GeometryPage> geometry_page_;
+    uint64_t buffer_offset_ = 0;
     D3D12_HEAP_TYPE heap_type_ = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_STATES state_ = D3D12_RESOURCE_STATE_COMMON;
     uint8_t* persistent_mapped_ptr_ = nullptr;
@@ -466,6 +477,7 @@ private:
     friend class DX12Backend;
     friend class DX12CommandContextImmediate;
 
+    bool upload_texture(std::span<const uint8_t> data, const RHITextureRef& dst, TextureSubresourceLayers layers);
     bool flush_graphics_bindings();
     bool flush_compute_bindings();
 
@@ -512,6 +524,7 @@ public:
     void buffer_barrier(const RHIBufferBarrier& barrier) override final;
     void copy_texture_to_buffer(RHITextureRef src, TextureSubresourceLayers src_subresource, RHIBufferRef dst, uint64_t dst_offset) override final;
     void copy_buffer_to_texture(RHIBufferRef src, uint64_t src_offset, RHITextureRef dst, TextureSubresourceLayers dst_subresource) override final;
+    bool upload_texture(std::span<const uint8_t> data, RHITextureRef dst, TextureSubresourceLayers dst_subresource) override final;
     void copy_buffer(RHIBufferRef src, uint64_t src_offset, RHIBufferRef dst, uint64_t dst_offset, uint64_t size) override final;
     void copy_texture(RHITextureRef src, TextureSubresourceLayers src_subresource, RHITextureRef dst, TextureSubresourceLayers dst_subresource) override final;
     void generate_mips(RHITextureRef src) override final;
@@ -636,6 +649,24 @@ public:
     ID3D12CommandSignature* indirect_signature(D3D12_INDIRECT_ARGUMENT_TYPE type, uint32_t stride);
 
 private:
+    friend class DX12CommandContext;
+
+    struct UploadSlice {
+        ID3D12Resource* resource;
+        uint8_t* mapped;
+        uint64_t offset;
+    };
+    struct UploadPage {
+        DX12Allocation resource;
+        uint8_t* mapped = nullptr;
+        uint64_t used_bytes = 0;
+    };
+    static constexpr uint64_t UPLOAD_PAGE_SIZE = 8ull * 1024 * 1024;
+    static constexpr size_t MAX_CACHED_UPLOAD_PAGES = 4;
+    std::optional<UploadSlice> allocate_upload_staging(uint64_t size, uint64_t alignment);
+    RHIBufferRef allocate_static_geometry(const RHIBufferInfo& info);
+    std::vector<std::weak_ptr<DX12GeometryPage>> geometry_pages_;
+
     struct RetiredMemory { uint64_t id; ComPtr<ID3D12Resource> resource; uint64_t fence = UINT64_MAX; };
     std::mutex retired_memory_mutex_;
     std::vector<RetiredMemory> retired_memory_;
@@ -681,8 +712,10 @@ private:
         bool sealed = true;
         std::vector<RHIResourceRef> resources;
         std::vector<DX12Allocation> uploads;
+        std::vector<UploadPage> upload_pages;
     };
     std::array<Submission, FRAMES_IN_FLIGHT> submissions_;
+    std::vector<UploadPage> free_upload_pages_;
     struct Completion {
         uint64_t fence;
         std::vector<std::function<void()>> callbacks;

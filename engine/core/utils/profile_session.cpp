@@ -223,7 +223,8 @@ void ProfileSession::print() const {
             const auto& event = buffer->events[i];
             if (event.context.operation_id && event.context.frame_id == UINT64_MAX &&
                 (!std::strncmp(event.name, "Load", 4) || !std::strncmp(event.name, "Engine", 6) ||
-                 !std::strncmp(event.name, "First", 5)))
+                 !std::strncmp(event.name, "First", 5) || !std::strcmp(event.name, "StartupToFirstFrame") ||
+                 !std::strcmp(event.name, "AssetIndex")))
                 std::printf("  %s: %.2f ms\n", event.name, milliseconds(event.end - event.start));
         }
     }

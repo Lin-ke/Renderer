@@ -88,25 +88,14 @@ struct JsonSerializer {
 
     template<typename T>
     static void deserialize(const std::string& str, T& value) {
-        if (str.empty()) {
-            return;
+        if (str.empty()) return;
+        // serialize() returns the JSON value with its outer archive object removed.
+        try {
+            Serializer::deserialize_wrapped<T, InputArchive>("{\"v\": " + str + "}", value, "v");
+        } catch (const cereal::Exception&) {
+            // Older prefab overrides can already contain an outer archive object.
+            Serializer::deserialize<T, InputArchive>(str, value);
         }
-        size_t first = str.find_first_not_of(" \t\n\r");
-        
-        bool looks_like_json = (first != std::string::npos && (str[first] == '{' || str[first] == '['));
-        
-        if (!looks_like_json) {
-             // Case 1: Raw primitive "500"
-             // Wrap it and read as NVP "v" so Cereal has a valid root object context
-             std::string wrapped = "{\"v\": " + str + "}";
-             Serializer::deserialize_wrapped<T, InputArchive>(wrapped, value, "v");
-             return;
-        }
-
-        // Case 2: Object "{...}" or Array "[...]"
-        // Could be a Class object OR a legacy wrapped primitive {"v": 500}
-        // Try direct read first (Preferred for Class objects / new format)
-        Serializer::deserialize<T, InputArchive>(str, value);
     }
 };
 

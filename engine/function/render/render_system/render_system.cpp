@@ -93,6 +93,7 @@ static std::string get_entity_name(Entity *entity) {
 }
 
 void RenderSystem::init(void *window_handle) {
+	PROFILE_SCOPE("RenderSystem::init");
 	INFO(LogRenderSystem, "RenderSystem Initialized");
 
 	native_window_handle_ = window_handle;
@@ -121,6 +122,7 @@ void RenderSystem::init(void *window_handle) {
 }
 
 void RenderSystem::init_base_resource() {
+	PROFILE_SCOPE("RenderSystem::init_base_resource");
 	RHIBackendInfo info = {};
 	info.type = BACKEND_DX12;
 #if defined(_DEBUG_)
@@ -211,6 +213,7 @@ void RenderSystem::init_base_resource() {
 
 	pool_ = backend_->create_command_pool({ queue_ });
 	recording_workers_ = std::make_unique<ThreadPool>(per_frame_common_resources_.front().commands.size() - 1);
+    for (auto& batch : recorded_batches_) batch = std::make_shared<RHICommandList>(CommandListInfo{});
 
 	for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; i++) {
 		for (auto& command : per_frame_common_resources_[i].commands) {
@@ -284,6 +287,7 @@ void RenderSystem::create_fallback_resources() {
 }
 
 void RenderSystem::init_passes() {
+	PROFILE_SCOPE("RenderSystem::init_passes");
 	// Initialize depth prepass
 	depth_prepass_ = std::make_shared<render::DepthPrePass>();
 	depth_prepass_->init();
@@ -798,13 +802,15 @@ bool RenderSystem::execute_frame(CompiledFrame frame) {
 
     const auto pass_count = frame.graph->get_execution_passes().size();
     const size_t batch_count = std::clamp(pass_count, size_t{1}, resource.commands.size());
-    std::vector<RHICommandListRef> batches(batch_count);
-    for (auto& batch : batches) batch = std::make_shared<RHICommandList>(CommandListInfo{});
+    const std::span batches(recorded_batches_.data(), batch_count);
     {
         PROFILE_SCOPE("RenderSystem_SceneRender");
         if (!frame.graph->prepare_pipeline(frame_slot, [&](uint32_t index) {
             return batches[std::min(size_t(index) * batch_count / std::max(pass_count, size_t{1}), batch_count - 1)];
-        })) return false;
+        })) {
+            for (const auto& batch : batches) batch->reset();
+            return false;
+        }
     }
 
     const std::span contexts(resource.commands.data(), batch_count);
@@ -1009,6 +1015,7 @@ void RenderSystem::destroy() {
 	depth_texture_view_.reset();
 	depth_texture_.reset();
 	recording_workers_.reset();
+    recorded_batches_.fill(nullptr);
 	pool_.reset();
 	swapchain_.reset();
 	queue_.reset();

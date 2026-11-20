@@ -18,6 +18,7 @@ struct DecodedImage {
 // Decode a single 2D image to tightly packed RGBA8. Color space is selected by
 // the Texture's RHI format, so data maps keep their original channel values.
 std::optional<DecodedImage> decode_image_rgba(std::span<const uint8_t> bytes);
+size_t peek_hdr_rgba_size(std::span<const uint8_t> bytes);
 
 struct BcImage {
     RHIFormat format;

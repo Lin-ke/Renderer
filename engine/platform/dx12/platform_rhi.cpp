@@ -105,6 +105,7 @@ void DX12DynamicRingBuffer::reset(uint64_t offset, uint64_t limit) {
 }
 
 DX12Backend::DX12Backend(const RHIBackendInfo& info) : RHIBackend(info) {
+    PROFILE_SCOPE("DX12Backend::init");
     if (info.enable_debug) {
         ComPtr<ID3D12Debug> debug;
         if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
@@ -168,6 +169,12 @@ void DX12Backend::collect_submissions() {
         if (!batch.sealed || batch.fence > completed) continue;
         batch.resources.clear();
         batch.uploads.clear();
+        for (auto& page : batch.upload_pages) {
+            if (free_upload_pages_.size() == MAX_CACHED_UPLOAD_PAGES) break;
+            page.used_bytes = 0;
+            free_upload_pages_.push_back(std::move(page));
+        }
+        batch.upload_pages.clear();
     }
     collect_memory();
 }
@@ -258,6 +265,8 @@ void DX12Backend::destroy() {
     RHIBackend::destroy();
     for (auto& resources : resource_map_) resources.clear();
     dynamic_ring_buffer_.destroy();
+    for (auto& batch : submissions_) batch.upload_pages.clear();
+    free_upload_pages_.clear();
     indirect_signatures_.clear();
     rtv_allocator_.destroy(); dsv_allocator_.destroy(); cpu_srv_uav_allocator_.destroy(); cpu_sampler_allocator_.destroy();
     gpu_srv_uav_heap_.destroy(); gpu_sampler_heap_.destroy();
@@ -375,6 +384,7 @@ RHISwapchainRef DX12Backend::create_swapchain(const RHISwapchainInfo& info) {
 }
 
 std::vector<uint8_t> DX12Backend::compile_shader(const char* source, const char* entry, const char* profile) {
+    PROFILE_SCOPE("DX12CompileShader");
     ComPtr<ID3DBlob> code, errors;
     UINT flags = D3DCOMPILE_ENABLE_STRICTNESS;
     if (backend_info_.enable_debug) flags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;

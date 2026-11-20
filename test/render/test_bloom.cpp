@@ -1,4 +1,5 @@
 #include "test/test_assertions.h"
+#include "test/pixel_comparison.h"
 #include "test/test_utils.h"
 #include "engine/function/render/graph/rdg_pool.h"
 #include "engine/function/render/render_pass/bloom_pass.h"
@@ -161,12 +162,13 @@ TEST_CASE("Bloom compiles on the render thread and records owned frame data on t
         CHECK(std::abs(int(pixel(1, 32, 16)) - 230) <= 1);
         CHECK(std::abs(int(pixel(2, 32, 16)) - 230) <= 1);
         CHECK(pixel(3, 0, 0) > 230);
-        int max_difference = 0;
-        for (size_t i = 0; i < frames[1].pixels.size(); ++i) {
-            max_difference = std::max(max_difference, std::abs(int(frames[1].pixels[i]) - int(frames[2].pixels[i])));
-        }
-        CHECK(max_difference <= 1);
         const auto results = utils::get_engine_path() / "build/test-results";
+        const auto comparison = test_utils::compare_pixels(
+            {frames[2].pixels, frames[2].extent.width, frames[2].extent.height},
+            {frames[1].pixels, frames[1].extent.width, frames[1].extent.height},
+            1, results / "bloom-zero-strength-diff.png");
+        CAPTURE(comparison);
+        CHECK(comparison.matches());
         REQUIRE(test_utils::save_screenshot_png((results / "bloom-enabled.png").string(), 65, 33, frames[0].pixels));
         REQUIRE(test_utils::save_screenshot_png((results / "bloom-disabled.png").string(), 65, 33, frames[1].pixels));
         CHECK_FALSE(backend->check_debug_messages("bloom on render and device threads"));

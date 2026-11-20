@@ -14,6 +14,14 @@ Catch2 的 `test_main.cpp` 统一初始化并关闭隐藏窗口引擎。具体 `
 
 像素和 Buffer 仍验证全部数据，但先聚合比较结果，再执行一次断言，不在每个像素/元素上调用断言。RGBA 图像可使用 `test_utils::image_matches(pixels, width, expected)`，expected(x,y) 返回四通道预期值，可传通道容差。大型场景验证截图、亮度和色彩分布，不依赖 UI 亮度或内部实现顺序。
 
+两份 RGBA8 回读可用 `test/pixel_comparison.h` 中的 `compare_pixels` 比较。已有 PNG 基线时可以传给 `compare_pixels_to_png`。通道容差默认为 0，包含 Alpha。像素超差时，结果包括差异像素数、全图最大通道差、第一处差异坐标和两侧 RGBA 值。传入差异图路径会把超差像素标红，其余像素透明。
+
+```cpp
+const auto comparison = test_utils::compare_pixels_to_png({pixels, width, height}, baseline_path, 1, diff_path);
+CAPTURE(comparison);
+CHECK(comparison.matches());
+```
+
 不要断言固定的 Pass 创建顺序、内部池对象数量、资源字段的重复 getter/setter 结果。依赖排序和资源复用通过真正执行 compute/render/copy 并回读输出验证。失败时保存图像和必要上下文，方便定位。
 
 ## 运行
@@ -21,6 +29,7 @@ Catch2 的 `test_main.cpp` 统一初始化并关闭隐藏窗口引擎。具体 `
 ```powershell
 xmake build utest
 xmake run utest
+xmake run utest "[dx12]"
 xmake run utest "[bloom]"
 xmake run utest "[profile]"
 ```

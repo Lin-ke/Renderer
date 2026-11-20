@@ -35,9 +35,9 @@ void DepthVisualizePass::create_shaders() {
     if (!backend) return;
     
     // Load pre-compiled vertex shader
-    auto vs_code = ShaderUtils::load_or_compile("depth_visualize_vs.cso", nullptr, "VSMain", "vs_5_0");
+    auto vs_code = ShaderUtils::load_builtin_shader("depth_visualize", "VSMain");
     if (vs_code.empty()) {
-        ERR(LogDepthVisualizePass, "Failed to load/compile vertex shader");
+        ERR(LogDepthVisualizePass, "Failed to load vertex shader");
         return;
     }
     
@@ -48,9 +48,9 @@ void DepthVisualizePass::create_shaders() {
     vertex_shader_ = std::make_shared<Shader>();
     vertex_shader_->shader_ = backend->create_shader(vs_info);
     
-    auto ps_code = ShaderUtils::load_or_compile("depth_visualize_ps.cso", nullptr, "PSMain", "ps_5_0");
+    auto ps_code = ShaderUtils::load_builtin_shader("depth_visualize", "PSMain");
     if (ps_code.empty()) {
-        ERR(LogDepthVisualizePass, "Failed to load/compile pixel shader");
+        ERR(LogDepthVisualizePass, "Failed to load pixel shader");
         return;
     }
     

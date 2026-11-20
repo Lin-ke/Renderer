@@ -21,7 +21,6 @@ std::shared_ptr<GpuSceneFrame> GpuSceneFrame::create(const std::vector<DrawBatch
     frame->instances_ = instances;
     frame->view_.view_projection = view_projection;
     frame->view_.instance_count = static_cast<uint32_t>(instances.size());
-    uint64_t position_bytes = 0, index_bytes = 0;
     for (const auto& instance : instances) {
         if (!instance.vertex_buffer || !instance.index_buffer) return nullptr;
         const auto& positions = instance.vertex_buffer->get_info();
@@ -33,25 +32,30 @@ std::shared_ptr<GpuSceneFrame> GpuSceneFrame::create(const std::vector<DrawBatch
             ERR(LogGpuScene, "GPU Driven solid rendering requires immutable float3 positions and uint32 indices");
             return nullptr;
         }
-        GpuGeometrySource source{instance.vertex_buffer, instance.index_buffer};
-        auto found = std::find(frame->sources_.begin(), frame->sources_.end(), source);
-        const auto geometry_index = static_cast<uint32_t>(found - frame->sources_.begin());
-        frame->geometry_indices_.push_back(geometry_index);
-        if (found == frame->sources_.end()) {
-            frame->sources_.push_back(std::move(source));
-            position_bytes += positions.size; index_bytes += indices.size;
+        auto position_page = instance.vertex_buffer->get_backing_buffer();
+        auto index_page = instance.index_buffer->get_backing_buffer();
+        if (!position_page) position_page = instance.vertex_buffer;
+        if (!index_page) index_page = instance.index_buffer;
+        if (position_page->get_info().size > UINT32_MAX || index_page->get_info().size > UINT32_MAX) return nullptr;
+        auto found = std::find_if(frame->groups_.begin(), frame->groups_.end(), [&](const auto& group) {
+            return group.positions == position_page && group.indices == index_page;
+        });
+        const auto group_index = static_cast<uint32_t>(found - frame->groups_.begin());
+        if (found == frame->groups_.end()) {
+            frame->groups_.push_back({std::move(position_page), std::move(index_page)});
         }
+        frame->instance_groups_.push_back(group_index);
+        ++frame->groups_[group_index].capacity;
     }
-    if (position_bytes > uint64_t(INT32_MAX) * sizeof(Vec3) || position_bytes > UINT32_MAX || index_bytes > UINT32_MAX) return nullptr;
-    frame->position_bytes_ = static_cast<uint32_t>(std::max<uint64_t>(position_bytes, sizeof(Vec3)));
-    frame->index_bytes_ = static_cast<uint32_t>(std::max<uint64_t>(index_bytes, sizeof(uint32_t)));
+    uint32_t first_draw = 0;
+    for (auto& group : frame->groups_) {
+        group.first_draw = first_draw;
+        first_draw += group.capacity;
+    }
+    frame->view_.group_count = static_cast<uint32_t>(frame->groups_.size());
     frame->instance_info_ = {.size = uint64_t(std::max(1u, frame->instance_count())) * sizeof(GpuSceneInstance),
         .stride = sizeof(GpuSceneInstance), .memory_usage = MEMORY_USAGE_GPU_ONLY, .type = RESOURCE_TYPE_BUFFER};
     frame->upload_info_ = {.size = frame->instance_info_.size, .memory_usage = MEMORY_USAGE_CPU_TO_GPU, .type = RESOURCE_TYPE_BUFFER};
-    frame->position_info_ = {.size = frame->position_bytes_, .stride = sizeof(Vec3),
-        .memory_usage = MEMORY_USAGE_GPU_ONLY, .type = RESOURCE_TYPE_VERTEX_BUFFER | RESOURCE_TYPE_BUFFER};
-    frame->index_info_ = {.size = frame->index_bytes_, .stride = sizeof(uint32_t),
-        .memory_usage = MEMORY_USAGE_GPU_ONLY, .type = RESOURCE_TYPE_INDEX_BUFFER | RESOURCE_TYPE_BUFFER};
     frame->view_info_ = {.size = sizeof(GpuSceneView), .memory_usage = MEMORY_USAGE_CPU_TO_GPU, .type = RESOURCE_TYPE_UNIFORM_BUFFER};
     return frame;
 }
@@ -67,25 +71,6 @@ bool GpuScene::prepare(GpuSceneFrame& frame, uint32_t frame_slot) {
     };
     if (!ensure(resources.upload, frame.upload_info_) || !ensure(resources.instances, frame.instance_info_) ||
         !ensure(resources.view, frame.view_info_)) return false;
-    const bool upload_geometry = !positions_ || frame.sources_ != sources_;
-    auto positions = positions_, indices = indices_;
-    if (upload_geometry) {
-        positions = backend->create_buffer(frame.position_info_);
-        indices = backend->create_buffer(frame.index_info_);
-        if (!positions || !indices) return false;
-    }
-    std::vector<uint32_t> vertex_offsets, index_offsets;
-    uint64_t position_offset = 0, index_offset = 0;
-    for (const auto& source : frame.sources_) {
-        vertex_offsets.push_back(static_cast<uint32_t>(position_offset / sizeof(Vec3)));
-        index_offsets.push_back(static_cast<uint32_t>(index_offset / sizeof(uint32_t)));
-        if (upload_geometry) {
-            frame.copies_.push_back({source.positions, positions, position_offset, source.positions->get_info().size});
-            frame.copies_.push_back({source.indices, indices, index_offset, source.indices->get_info().size});
-        }
-        position_offset += source.positions->get_info().size;
-        index_offset += source.indices->get_info().size;
-    }
     std::vector<GpuSceneInstance> data(std::max(1u, frame.instance_count()));
     for (size_t i = 0; i < frame.instances_.size(); ++i) {
         const auto& input = frame.instances_[i]; auto& output = data[i];
@@ -101,34 +86,29 @@ bool GpuScene::prepare(GpuSceneFrame& frame, uint32_t frame_slot) {
             output.color = Vec4(channel(0),channel(8),channel(16),1);
         }
         output.index_count = input.index_count;
-        output.first_index = index_offsets[frame.geometry_indices_[i]] + input.index_offset;
-        output.vertex_offset = static_cast<int32_t>(vertex_offsets[frame.geometry_indices_[i]]);
-        output.object_id = input.object_id;
+        output.first_index = static_cast<uint32_t>(input.index_buffer->get_buffer_offset() / sizeof(uint32_t)) + input.index_offset;
+        output.vertex_offset = static_cast<uint32_t>(input.vertex_buffer->get_buffer_offset() / sizeof(Vec3));
+        output.draw_group = frame.instance_groups_[i];
+        output.first_draw = frame.groups_[output.draw_group].first_draw;
     }
     auto* mapped = resources.upload->map(); if (!mapped) return false;
     memcpy(mapped, data.data(), size_t(frame.instance_info_.size));
     resources.upload->unmap_written_range(0, frame.instance_info_.size);
     mapped = resources.view->map(); if (!mapped) return false;
     memcpy(mapped, &frame.view_, sizeof(frame.view_)); resources.view->unmap();
-    if (upload_geometry) {
-        positions_ = std::move(positions); indices_ = std::move(indices); sources_ = frame.sources_;
-    }
     frame.upload_buffer_ = resources.upload; frame.instances_buffer_ = resources.instances;
-    frame.view_buffer_ = resources.view; frame.positions_buffer_ = positions_; frame.indices_buffer_ = indices_;
-    frame.copies_.push_back({resources.upload, resources.instances, 0, frame.instance_info_.size});
+    frame.view_buffer_ = resources.view;
     frame.prepared_ = true;
     return true;
 }
 
 bool GpuSceneFrame::bind(RDGBuilder& graph) const {
     return prepared_ && graph.bind_external_buffer(instances_handle_, instances_buffer_) &&
-        graph.bind_external_buffer(upload_handle_, upload_buffer_) && graph.bind_external_buffer(view_handle_, view_buffer_) &&
-        graph.bind_external_buffer(positions_handle_, positions_buffer_) && graph.bind_external_buffer(indices_handle_, indices_buffer_);
+        graph.bind_external_buffer(upload_handle_, upload_buffer_) && graph.bind_external_buffer(view_handle_, view_buffer_);
 }
 
 void GpuSceneFrame::record_uploads(RDGPassContext context) const {
-    for (const auto& copy : copies_)
-        context.command->copy_buffer(copy.source, 0, copy.destination, copy.destination_offset, copy.bytes);
+    context.command->copy_buffer(upload_buffer_, 0, instances_buffer_, 0, instance_info_.size);
 }
 
 }

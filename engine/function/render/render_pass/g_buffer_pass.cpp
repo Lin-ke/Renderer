@@ -74,9 +74,9 @@ void GBufferPass::create_shaders() {
     auto backend = EngineContext::rhi();
     if (!backend) return;
     
-    auto vs_code = ShaderUtils::load_or_compile("g_buffer_vs.cso", nullptr, "VSMain", "vs_5_0");
+    auto vs_code = ShaderUtils::load_builtin_shader("g_buffer", "VSMain");
     if (vs_code.empty()) {
-        ERR(LogGBufferPass, "Failed to load/compile vertex shader");
+        ERR(LogGBufferPass, "Failed to load vertex shader");
         return;
     }
     
@@ -94,9 +94,9 @@ void GBufferPass::create_shaders() {
     vertex_shader_ = std::make_shared<Shader>();
     vertex_shader_->shader_ = vs;
     
-    auto ps_code = ShaderUtils::load_or_compile("g_buffer_ps.cso", nullptr, "PSMain", "ps_5_0");
+    auto ps_code = ShaderUtils::load_builtin_shader("g_buffer", "PSMain");
     if (ps_code.empty()) {
-        ERR(LogGBufferPass, "Failed to load/compile pixel shader");
+        ERR(LogGBufferPass, "Failed to load pixel shader");
         return;
     }
     

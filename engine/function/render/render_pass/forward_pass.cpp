@@ -59,9 +59,9 @@ void ForwardPass::create_shaders() {
     auto backend = EngineContext::rhi();
     if (!backend) return;
     
-    auto vs_code = ShaderUtils::load_or_compile("forward_pass_vs.cso", nullptr, "VSMain", "vs_5_0");
+    auto vs_code = ShaderUtils::load_builtin_shader("forward_pass", "VSMain");
     if (vs_code.empty()) {
-        ERR(LogForwardPass, "Failed to load/compile vertex shader");
+        ERR(LogForwardPass, "Failed to load vertex shader");
         return;
     }
     
@@ -79,9 +79,9 @@ void ForwardPass::create_shaders() {
     vertex_shader_ = std::make_shared<Shader>();
     vertex_shader_->shader_ = vs;
     
-    auto fs_code = ShaderUtils::load_or_compile("forward_pass_ps.cso", nullptr, "PSMain", "ps_5_0");
+    auto fs_code = ShaderUtils::load_builtin_shader("forward_pass", "PSMain");
     if (fs_code.empty()) {
-        ERR(LogForwardPass, "Failed to load/compile fragment shader");
+        ERR(LogForwardPass, "Failed to load fragment shader");
         return;
     }
     

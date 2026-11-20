@@ -5,11 +5,14 @@
 #include "engine/function/asset/asset_manager.h"
 #include "engine/core/utils/profiler.h"
 #include <zstd.h>
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cstring>
 #include <fstream>
 #include <filesystem>
+#include <variant>
 
 DECLARE_LOG_TAG(LogRenderResource);
 DEFINE_LOG_TAG(LogRenderResource, "RenderResource");
@@ -19,6 +22,10 @@ namespace {
 // frame of tightly packed BC mip blocks. Older entries hold source images.
 constexpr uint32_t bc_zstd_magic = 0x315a4342;
 using BcHeader = std::array<uint32_t, 5>; // magic, format, width, height, mip count
+constexpr std::array<uint8_t, 4> baked_cubemap_magic{'C', 'U', 'B', '1'};
+constexpr uint32_t cubemap_faces = 6;
+constexpr uint32_t rgba16f_texel_bytes = 8;
+std::atomic<uint64_t> prepared_upload_bytes = 0;
 
 bool is_bc_payload(std::span<const uint8_t> bytes) {
     return bytes.size() >= 4 && std::memcmp(bytes.data(), "BCZ1", 4) == 0;
@@ -39,6 +46,7 @@ bool compress_bc_dds(std::vector<uint8_t>& bytes, RHIFormat requested) {
 }
 
 std::optional<BcImage> read_bc_payload(std::span<const uint8_t> bytes) {
+    PROFILE_SCOPE("Texture::decode_bc_payload");
     BcHeader header{};
     if (bytes.size() <= sizeof(header)) return std::nullopt;
     std::memcpy(header.data(), bytes.data(), sizeof(header));
@@ -53,7 +61,25 @@ std::optional<BcImage> read_bc_payload(std::span<const uint8_t> bytes) {
     return image;
 }
 
+bool reserve_prepared_upload_bytes(uint64_t bytes, uint64_t budget) {
+    if (!bytes || bytes > budget) return false;
+    auto used = prepared_upload_bytes.load(std::memory_order_relaxed);
+    while (used <= budget - bytes) {
+        if (prepared_upload_bytes.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed)) return true;
+    }
+    return false;
+}
+
 } // namespace
+
+struct Texture::PreparedUpload {
+    explicit PreparedUpload(uint64_t bytes) : reserved_bytes(bytes) {}
+    ~PreparedUpload() { prepared_upload_bytes.fetch_sub(reserved_bytes, std::memory_order_relaxed); }
+    const uint64_t reserved_bytes;
+    std::variant<BcImage, DecodedImage> image;
+};
+
+Texture::Texture() = default;
 
 TextureViewType texture_type_to_view_type(TextureType type) {
     switch (type) {
@@ -259,59 +285,175 @@ void Texture::load_from_file() {
 
 bool Texture::upload_bc(RHIFormat gpu_format, Extent3D extent, uint32_t mip_levels,
     std::span<const uint8_t> blocks) {
-    auto backend = EngineContext::rhi();
-    auto staging = backend->create_buffer({.size = blocks.size(), .memory_usage = MEMORY_USAGE_CPU_ONLY,
-        .type = RESOURCE_TYPE_BUFFER, .creation_flag = BUFFER_CREATION_PERSISTENT_MAP});
-    if (!staging) return false;
-    void* mapped = staging->map();
-    if (!mapped) return false;
-    std::memcpy(mapped, blocks.data(), blocks.size());
-    staging->unmap();
-
     extent_ = extent;
     mip_levels_ = mip_levels;
     init_rhi(gpu_format);
-    if (!texture_ || !texture_view_) return false;
-    auto command = backend->get_immediate_command();
+    if (!texture_ || !texture_view_) {
+        discard_failed_upload();
+        return false;
+    }
+
+    auto command = EngineContext::rhi()->get_immediate_command();
     const TextureSubresourceRange range{TEXTURE_ASPECT_COLOR, 0, mip_levels, 0, 1};
     command->texture_barrier({texture_, RESOURCE_STATE_UNDEFINED, RESOURCE_STATE_TRANSFER_DST, range});
-    size_t offset = 0;
     for (uint32_t mip = 0; mip < mip_levels; ++mip) {
-        command->copy_buffer_to_texture(staging, offset, texture_, {TEXTURE_ASPECT_COLOR, mip, 0, 1});
-        offset += bc_mip_size(gpu_format, extent, mip);
+        const auto mip_size = bc_mip_size(gpu_format, extent, mip);
+        if (mip_size > blocks.size() ||
+            !command->upload_texture(blocks.first(mip_size), texture_, {TEXTURE_ASPECT_COLOR, mip, 0, 1})) {
+            discard_failed_upload();
+            return false;
+        }
+        blocks = blocks.subspan(mip_size);
     }
     command->texture_barrier({texture_, RESOURCE_STATE_TRANSFER_DST, RESOURCE_STATE_SHADER_RESOURCE, range});
     return true;
+}
+
+void Texture::discard_failed_upload() {
+    if (auto* render_resource = EngineContext::render_resource()) {
+        render_resource->release_bindless_id(texture_id_, BINDLESS_SLOT_TEXTURE_2D);
+    }
+    texture_id_ = 0;
+    texture_view_.reset();
+    texture_.reset();
+}
+
+size_t Texture::baked_cubemap_size() const {
+    if (texture_type_ != TextureType::TextureCube || format_ != FORMAT_R16G16B16A16_SFLOAT ||
+        mip_levels_ != 1 || array_layer_ != cubemap_faces || extent_.depth != 1 ||
+        extent_.width != extent_.height || !extent_.width || extent_.width > 16384) return 0;
+    return size_t(extent_.width) * extent_.height * cubemap_faces * rgba16f_texel_bytes;
+}
+
+bool Texture::bake_cubemap() {
+    PROFILE_SCOPE("Texture::bake_cubemap");
+    auto backend = EngineContext::rhi();
+    const auto size = baked_cubemap_size();
+    if (!backend || !texture_ || !texture_view_ || !size) return false;
+
+    std::vector<uint8_t> baked;
+    EngineContext::run_device_task([&] {
+        auto readback = backend->create_buffer({.size = size + baked_cubemap_magic.size(),
+            .memory_usage = MEMORY_USAGE_GPU_TO_CPU});
+        if (!readback) return;
+        auto command = backend->get_immediate_command();
+        command->copy_texture_to_buffer(texture_, {TEXTURE_ASPECT_COLOR, 0, 0, cubemap_faces},
+            readback, baked_cubemap_magic.size());
+        command->texture_barrier({texture_, RESOURCE_STATE_TRANSFER_SRC, RESOURCE_STATE_SHADER_RESOURCE,
+            {TEXTURE_ASPECT_COLOR, 0, 1, 0, cubemap_faces}});
+        command->flush();
+        baked = readback->snapshot_data();
+    });
+    if (baked.size() != size + baked_cubemap_magic.size()) return false;
+    std::copy(baked_cubemap_magic.begin(), baked_cubemap_magic.end(), baked.begin());
+    image_data_.clear();
+    image_data_.push_back(std::move(baked));
+    mark_dirty();
+    return true;
+}
+
+void Texture::load_baked_cubemap(std::span<const uint8_t> bytes, bool batch_uploads) {
+    const auto size = baked_cubemap_size();
+    if (!size || size != bytes.size()) {
+        ERR(LogRenderResource, "Invalid baked cubemap payload for '{}'", name_);
+        return;
+    }
+
+    EngineContext::run_device_task([&] {
+        init_rhi(format_);
+        if (!texture_ || !texture_view_) {
+            discard_failed_upload();
+            return;
+        }
+        auto command = EngineContext::rhi()->get_immediate_command();
+        const TextureSubresourceRange range{TEXTURE_ASPECT_COLOR, 0, 1, 0, cubemap_faces};
+        command->texture_barrier({texture_, RESOURCE_STATE_UNDEFINED, RESOURCE_STATE_TRANSFER_DST, range});
+        if (command->upload_texture(bytes, texture_, {TEXTURE_ASPECT_COLOR, 0, 0, cubemap_faces})) {
+            command->texture_barrier({texture_, RESOURCE_STATE_TRANSFER_DST, RESOURCE_STATE_SHADER_RESOURCE, range});
+        } else {
+            ERR(LogRenderResource, "Failed to upload baked cubemap '{}'", name_);
+            discard_failed_upload();
+        }
+        command->finish_asset_upload(batch_uploads);
+    });
+}
+
+bool Texture::is_baked_cubemap() const {
+    return image_data_.size() == 1 && image_data_.front().size() >= baked_cubemap_magic.size() &&
+        std::equal(baked_cubemap_magic.begin(), baked_cubemap_magic.end(), image_data_.front().begin());
+}
+
+uint64_t Texture::upload_preparation_size() const {
+    if (image_data_.size() != 1) return 0;
+    const auto& bytes = image_data_.front();
+    if (is_bc_payload(bytes)) {
+        if (bytes.size() <= sizeof(BcHeader)) return 0;
+        const auto size = ZSTD_getFrameContentSize(bytes.data() + sizeof(BcHeader), bytes.size() - sizeof(BcHeader));
+        return size <= prepared_upload_budget ? size : 0;
+    }
+    const auto size = peek_hdr_rgba_size(bytes);
+    return size <= prepared_upload_budget ? size : 0;
+}
+
+void Texture::prepare_device_upload() {
+    if (is_baked_cubemap()) {
+        prepared_device_upload_ = true;
+        return;
+    }
+    const auto size = upload_preparation_size();
+    if (!reserve_prepared_upload_bytes(size, prepared_upload_budget)) return;
+    auto prepared = std::make_unique<PreparedUpload>(size);
+    const auto& bytes = image_data_.front();
+    if (is_bc_payload(bytes)) {
+        auto image = read_bc_payload(bytes);
+        if (!image) return;
+        prepared->image = std::move(*image);
+    } else {
+        PROFILE_SCOPE("Texture::decode_hdr_payload");
+        auto image = decode_image_rgba(bytes);
+        if (!image || image->pixels.size() != size) return;
+        prepared->image = std::move(*image);
+    }
+    prepared_upload_ = std::move(prepared);
+    prepared_device_upload_ = true;
 }
 
 void Texture::load_from_image_data() {
     PROFILE_SCOPE("Texture::load_from_image_data");
     if (image_data_.empty() || !EngineContext::rhi()) return;
     const bool batch_uploads = AssetManager::is_upload_batch_active();
+    if (is_baked_cubemap()) {
+        const auto bytes = std::span<const uint8_t>(image_data_.front()).subspan(baked_cubemap_magic.size());
+        load_baked_cubemap(bytes, batch_uploads);
+        return;
+    }
 
     struct Layer {
         uint32_t index;
         DecodedImage image;
     };
     std::vector<Layer> layers;
+    const auto prepared = std::move(prepared_upload_);
     for (uint32_t i = 0; i < image_data_.size(); ++i) {
         const auto& bytes = image_data_[i];
         if (bytes.empty()) continue;
         if (is_bc_payload(bytes)) {
-            const auto bc = read_bc_payload(bytes);
+            const auto* prepared_bc = prepared ? std::get_if<BcImage>(&prepared->image) : nullptr;
+            std::optional<BcImage> decoded;
+            if (!prepared_bc) decoded = read_bc_payload(bytes);
+            const auto* bc = prepared_bc ? prepared_bc : decoded ? &*decoded : nullptr;
             bool uploaded = false;
             if (bc) {
                 EngineContext::run_device_task([&] {
                     uploaded = upload_bc(bc->format, bc->extent, bc->mip_levels, bc->blocks);
-                    if (uploaded) {
-                        EngineContext::rhi()->get_immediate_command()->finish_asset_upload(batch_uploads);
-                    }
+                    EngineContext::rhi()->get_immediate_command()->finish_asset_upload(batch_uploads);
                 });
             }
             if (!uploaded) ERR(LogRenderResource, "Failed to upload embedded BC texture '{}'", name_);
             return;
         }
-        auto decoded = decode_image_rgba(bytes);
+        auto* prepared_rgba = prepared ? std::get_if<DecodedImage>(&prepared->image) : nullptr;
+        auto decoded = prepared_rgba ? std::optional<DecodedImage>(std::move(*prepared_rgba)) : decode_image_rgba(bytes);
         if (!decoded) {
             ERR(LogRenderResource, "Failed to decode embedded image data[{}]", i);
             continue;
@@ -325,23 +467,21 @@ void Texture::load_from_image_data() {
         extent_ = {layers.front().image.width, layers.front().image.height, 1};
         mip_levels_ = extent_.mip_size();
         init_rhi(format_);
-        if (!texture_) return;
+        if (!texture_ || !texture_view_) {
+            discard_failed_upload();
+            return;
+        }
 
         auto command = backend->get_immediate_command();
-        std::vector<RHIBufferRef> staging_buffers;
         for (const auto& layer : layers) {
-            const auto& pixels = layer.image.pixels;
-            auto staging = backend->create_buffer({.size = pixels.size(), .memory_usage = MEMORY_USAGE_CPU_ONLY,
-                .type = RESOURCE_TYPE_BUFFER, .creation_flag = BUFFER_CREATION_PERSISTENT_MAP});
-            if (!staging) continue;
-            void* mapped = staging->map();
-            if (!mapped) continue;
-            std::memcpy(mapped, pixels.data(), pixels.size());
-            staging->unmap();
             command->texture_barrier({texture_, RESOURCE_STATE_UNDEFINED, RESOURCE_STATE_TRANSFER_DST,
                                       {TEXTURE_ASPECT_COLOR, 0, mip_levels_, layer.index, 1}});
-            command->copy_buffer_to_texture(staging, 0, texture_, {TEXTURE_ASPECT_COLOR, 0, layer.index, 1});
-            staging_buffers.push_back(std::move(staging));
+            if (!command->upload_texture(layer.image.pixels, texture_, {TEXTURE_ASPECT_COLOR, 0, layer.index, 1})) {
+                ERR(LogRenderResource, "Failed to upload texture '{}' layer {}", name_, layer.index);
+                discard_failed_upload();
+                command->finish_asset_upload(batch_uploads);
+                return;
+            }
         }
 
         const TextureSubresourceRange range{TEXTURE_ASPECT_COLOR, 0, mip_levels_, 0, array_layer_};
@@ -383,45 +523,19 @@ void Texture::capture_image_data() {
 }
 
 void Texture::set_data(void* data, uint32_t size) {
-    if (!EngineContext::rhi()) {
-        return;
-    }
-    EngineContext::run_device_task([&] {
-        RHIBufferInfo staging_info = {};
-        staging_info.size = size;
-        staging_info.memory_usage = MEMORY_USAGE_CPU_ONLY;
-        staging_info.type = RESOURCE_TYPE_BUFFER;
-        staging_info.creation_flag = BUFFER_CREATION_PERSISTENT_MAP;
-
-        RHIBufferRef staging_buffer = EngineContext::rhi()->create_buffer(staging_info);
-        void* mapped_data = staging_buffer->map();
-        memcpy(mapped_data, data, size);
-        staging_buffer->unmap();
-
-        auto immediate_command = EngineContext::rhi()->get_immediate_command();
-
-        immediate_command->texture_barrier({
-            texture_,
-            RESOURCE_STATE_UNDEFINED,
-            RESOURCE_STATE_TRANSFER_DST,
-            {TEXTURE_ASPECT_COLOR, 0, mip_levels_, 0, array_layer_}
-        });
-
-        immediate_command->copy_buffer_to_texture(
-            staging_buffer,
-            0,
-            texture_,
-            {TEXTURE_ASPECT_COLOR, 0, 0, array_layer_}
-        );
-
-        immediate_command->texture_barrier({
-            texture_,
-            RESOURCE_STATE_TRANSFER_DST,
-            RESOURCE_STATE_SHADER_RESOURCE,
-            {TEXTURE_ASPECT_COLOR, 0, mip_levels_, 0, array_layer_}
-        });
-
-        immediate_command->submit_pending();
+    auto backend = EngineContext::rhi();
+    if (!backend || !data || !size) return;
+    const std::span<const uint8_t> bytes(static_cast<const uint8_t*>(data), size);
+    EngineContext::run_device_task([this, backend, bytes] {
+        if (!texture_) return;
+        auto command = backend->get_immediate_command();
+        const TextureSubresourceRange range{TEXTURE_ASPECT_COLOR, 0, mip_levels_, 0, array_layer_};
+        command->texture_barrier({texture_, RESOURCE_STATE_UNDEFINED, RESOURCE_STATE_TRANSFER_DST, range});
+        if (!command->upload_texture(bytes, texture_, {TEXTURE_ASPECT_COLOR, 0, 0, array_layer_})) {
+            ERR(LogRenderResource, "Failed to update texture '{}'", name_);
+        }
+        command->texture_barrier({texture_, RESOURCE_STATE_TRANSFER_DST, RESOURCE_STATE_SHADER_RESOURCE, range});
+        command->submit_pending();
     });
 }
 

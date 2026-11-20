@@ -86,6 +86,10 @@ bool RDGBuilder::compile() {
     // A physical imported resource can have several graph names. Its hazards
     // must still be tracked as one resource.
     std::unordered_map<RHIResource*, NodeID> physical_resources;
+    const auto physical_buffer = [](const RHIBufferRef& buffer) -> RHIBuffer* {
+        auto backing = buffer ? buffer->get_backing_buffer() : nullptr;
+        return backing ? backing.get() : buffer.get();
+    };
     std::map<NodeID, ResourceUses> resources;
     auto register_resource = [&](RDGResourceNodeRef node, RHIResource* physical) -> ResourceUses& {
         NodeID key = node->ID();
@@ -117,7 +121,7 @@ bool RDGBuilder::compile() {
     }
     for (const auto& [id, output] : extracted_buffers_) {
         auto* node = static_cast<RDGBufferNode*>(graph_->GetNode(id));
-        register_resource(node, node->buffer_.get());
+        register_resource(node, physical_buffer(node->buffer_));
     }
 
     for (size_t i = 0; i < count; ++i) {
@@ -171,7 +175,7 @@ bool RDGBuilder::compile() {
             if (uses.imported && write) roots[i] = true;
         });
         pass->for_each_buffer([&](RDGBufferEdgeRef edge, RDGBufferNodeRef buffer) {
-            auto& uses = register_resource(buffer, buffer->buffer_.get());
+            auto& uses = register_resource(buffer, physical_buffer(buffer->buffer_));
             buffer_usages_[resource_key(buffer)].push_back({pass, edge});
             const auto& info = buffer->get_info();
             if (edge->offset >= info.size || (edge->size && edge->size > info.size - edge->offset)) {
@@ -179,8 +183,9 @@ bool RDGBuilder::compile() {
             }
             bool write = edge->as_shader_read_write || edge->is_output();
             bool read = edge->as_shader_read || edge->as_shader_read_write || edge->as_output_read_write || edge->as_buffer_read;
-            uses.accesses.push_back({i, read, write, !write, edge->offset,
-                edge->size ? uint64_t(edge->offset) + edge->size : info.size});
+            const auto offset = buffer->buffer_ ? buffer->buffer_->get_buffer_offset() : 0;
+            uses.accesses.push_back({i, read, write, !write, offset + edge->offset,
+                offset + (edge->size ? uint64_t(edge->offset) + edge->size : info.size)});
             if (uses.imported && write) roots[i] = true;
         });
         if (!compile_info_.error.empty()) return fail(compile_info_.error);
@@ -193,6 +198,8 @@ bool RDGBuilder::compile() {
             if (resource.exported && !resource.imported) return fail("Output has no producer: " + resource.name);
             continue;
         }
+        if (resource.imported && std::ranges::none_of(resource.accesses, [](const auto& access) { return access.write; }))
+            continue;
         std::set<uint64_t> xs, ys;
         uint32_t aspects = 0;
         for (const auto& access : resource.accesses) {

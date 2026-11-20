@@ -439,11 +439,12 @@ bool DX12CommandContext::flush_bindings(bool compute) {
                 auto info = buffer->get_info();
                 uint32_t stride = info.stride ? info.stride : 4;
                 uint64_t size = descriptor->buffer_range ? descriptor->buffer_range : info.size - descriptor->buffer_offset;
+                uint64_t first_element = (buffer->get_buffer_offset() + descriptor->buffer_offset) / stride;
                 if (is_uav(entry.type)) {
                     D3D12_UNORDERED_ACCESS_VIEW_DESC view = {};
                     view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
                     view.Format = info.stride ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_TYPELESS;
-                    view.Buffer.FirstElement = descriptor->buffer_offset / stride; view.Buffer.NumElements = UINT(size / stride);
+                    view.Buffer.FirstElement = first_element; view.Buffer.NumElements = UINT(size / stride);
                     view.Buffer.StructureByteStride = info.stride;
                     view.Buffer.Flags = info.stride ? D3D12_BUFFER_UAV_FLAG_NONE : D3D12_BUFFER_UAV_FLAG_RAW;
                     device->CreateUnorderedAccessView(buffer->get_resource(), nullptr, &view, destination);
@@ -451,7 +452,7 @@ bool DX12CommandContext::flush_bindings(bool compute) {
                     D3D12_SHADER_RESOURCE_VIEW_DESC view = {};
                     view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER; view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                     view.Format = info.stride ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_TYPELESS;
-                    view.Buffer.FirstElement = descriptor->buffer_offset / stride; view.Buffer.NumElements = UINT(size / stride);
+                    view.Buffer.FirstElement = first_element; view.Buffer.NumElements = UINT(size / stride);
                     view.Buffer.StructureByteStride = info.stride;
                     view.Buffer.Flags = info.stride ? D3D12_BUFFER_SRV_FLAG_NONE : D3D12_BUFFER_SRV_FLAG_RAW;
                     device->CreateShaderResourceView(buffer->get_resource(), &view, destination);

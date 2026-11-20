@@ -94,6 +94,8 @@ void Model::on_load() override {
 
 Virtual paths (`/Game/...`, `/Engine/...`) abstract physical locations. The mapping is built at runtime by `EngineContext::asset()->init(game_path)` which scans asset directories.     
 
+An optional game asset pack supplies the `/Game` path index and payloads from a single read-only file. The cooker walks the dependencies of a root asset, preserves the native paths and UIDs, and writes records in dependency order. It removes indentation from JSON while preserving value text and writes binary Mesh vertex arrays as contiguous numeric data. The loaders still accept older Mesh archives with compact text vectors. Mounted packs keep the normal dependency scheduling and asset initialization.
+
 ```text
 /Game/models/hero.asset ──────┐
                               ├──► AssetManager scans ──► UID -> Path map  
@@ -115,9 +117,9 @@ auto scene = EngineContext::asset()->load_asset<Scene>(uid);
 // Option 3: Async Load (Returns futures)
 auto load_tasks = EngineContext::asset()->enqueue_load_task(uid);
 ```
-The thread pool reads and deserializes native asset files in parallel. `load_asset` blocks until dependency resolution and `on_load()` finish on the calling thread. `enqueue_load_task` can prefetch deserialized assets before a later `load_asset` call.
+The thread pool discovers dependencies and reads payloads concurrently. A payload becomes ready when its header is read and its dependencies have finished reading. Each load starts with up to three payload slots during discovery. Workers become available to read more payloads as the outstanding header queue shrinks. JSON metadata scans stop after `uid` for path discovery and after `deps` for dependency discovery. Edited JSON with a different field order uses the full archive reader. Initialization follows the declared dependency order. A load originating on a pool worker reads inline so a worker can complete a load without waiting for another worker. `load_asset` blocks until dependency resolution and `on_load()` finish. `enqueue_load_task` can prefetch deserialized assets before a later `load_asset` call.
 
-During dependency loading, `load_asset` initializes each ready asset in dependency order while the remaining reads continue. Texture and mesh uploads within the same load share an immediate command list. DX12 submits a batch after 30 uploads or after recording at least 64 MiB of native staging data. `load_asset` queues the remaining batch before returning. It waits for a submission slot when all slots are still in use.
+During a blocking dependency load, workers can decode BC textures and embedded HDR images while reading assets. Up to 64 MiB of decoded data can be held by the preparation queue. Textures that initially had to wait for this budget get another parallel preparation pass once the streaming uploads finish. Ready meshes, predecoded textures and baked cubemaps without dependencies are queued for batched Device initialization. This can overlap header discovery and reads on unrelated branches. Other assets initialize in dependency order. Texture and mesh uploads within the same load share an immediate command list. DX12 submits a batch after 30 uploads or after recording at least 64 MiB of native staging data. `load_asset` queues the remaining batch before returning. It waits for a submission slot when all slots are still in use.
 
 ### Generating UIDs for Source Assets
 
@@ -174,6 +176,6 @@ asset->is_initialized();
 
 ## Compact math loading
 
-Native binary math-vector arrays retain the existing compact-string archive format, but load through a buffered reader and `from_chars` numeric conversion. JSON and existing asset files remain compatible. Changes to this binary representation must update the matching reader in `math_reflect.h`.
+Legacy binary math-vector arrays load through a buffered reader and `from_chars` numeric conversion. New binary Mesh files mark their raw vertex layout before the first array. JSON continues to use compact text vectors.
 
 The Sun Temple loading optimization, compatibility checks and measured results are recorded in [load_optimization](../doc/optimization/load_optimization/README.md).

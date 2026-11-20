@@ -5,23 +5,27 @@ struct SceneInstance {
     float4 color;
     uint index_count;
     uint first_index;
-    int vertex_offset;
-    uint object_id;
+    uint vertex_offset;
+    uint draw_group;
+    uint first_draw;
+    uint3 instance_padding;
 };
 
 cbuffer View : register(b0) {
     float4x4 view_projection;
     uint instance_count;
-    uint3 padding;
+    uint group_count;
+    uint2 padding;
 };
 StructuredBuffer<SceneInstance> instances : register(t0);
+StructuredBuffer<float3> positions : register(t1);
 RWByteAddressBuffer arguments : register(u0);
 RWStructuredBuffer<uint> visible_ids : register(u1);
 RWByteAddressBuffer draw_count : register(u2);
 
-[numthreads(1,1,1)]
+[numthreads(64,1,1)]
 void ResetCS(uint3 id : SV_DispatchThreadID) {
-    draw_count.Store(0,0);
+    if (id.x < max(1u,group_count)) draw_count.Store(id.x*4,0);
 }
 
 [numthreads(64,1,1)]
@@ -44,16 +48,17 @@ void CullCS(uint3 id : SV_DispatchThreadID) {
     }
     if (outside) return;
     uint output_index;
-    draw_count.InterlockedAdd(0,1,output_index);
+    draw_count.InterlockedAdd(item.draw_group*4,1,output_index);
     // At most one command is emitted per candidate, so the output fits its capacity.
-    arguments.Store4(output_index*20,uint4(item.index_count,1,item.first_index,asuint(item.vertex_offset)));
+    output_index += item.first_draw;
+    arguments.Store4(output_index*20,uint4(item.index_count,1,item.first_index,0));
     arguments.Store(output_index*20+16,output_index);
     visible_ids[output_index] = id.x;
 }
 
 struct RasterInput {
-    float3 position : POSITION0;
     uint scene_index : INSTANCE_ID0;
+    uint vertex_index : SV_VertexID;
 };
 struct RasterOutput {
     float4 position : SV_Position;
@@ -62,7 +67,8 @@ struct RasterOutput {
 RasterOutput VSMain(RasterInput input) {
     SceneInstance item = instances[input.scene_index];
     RasterOutput output;
-    output.position = mul(view_projection,mul(item.model,float4(input.position,1)));
+    const float3 position = positions[item.vertex_offset + input.vertex_index];
+    output.position = mul(view_projection,mul(item.model,float4(position,1)));
     output.color = item.color;
     return output;
 }

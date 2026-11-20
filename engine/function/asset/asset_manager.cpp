@@ -1,22 +1,27 @@
 #include "asset_manager.h"
+#include "asset_pack.h"
 #include "engine/core/log/Log.h"
 #include "engine/core/os/thread_pool.h"
 #include "engine/core/utils/path_utils.h"
-#include "engine/function/asset/asset_manager.h"
+#include "engine/function/render/render_resource/texture.h"
 #include "engine/main/engine_context.h"
 #include "engine/core/utils/profiler.h"
 #include "engine/core/utils/profile_probe.h"
 
 #include <algorithm>
+#include <array>
 #include <cereal/archives/binary.hpp>
 #include <cereal/archives/json.hpp>
 #include <cereal/types/memory.hpp>
 #include <cereal/types/vector.hpp>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iterator>
 #include <optional>
 #include <ranges>
 #include <vector>
@@ -31,13 +36,15 @@ thread_local bool asset_upload_batch_active = false;
 
 class AssetUploadBatch {
 public:
-	explicit AssetUploadBatch(bool enabled) : owns_batch_(enabled && !asset_upload_batch_active) {
+	explicit AssetUploadBatch(bool enabled, bool submit_on_exit = true)
+		: owns_batch_(enabled && !asset_upload_batch_active), submit_on_exit_(submit_on_exit) {
 		if (owns_batch_) asset_upload_batch_active = true;
 	}
 
 	~AssetUploadBatch() {
 		if (!owns_batch_) return;
 		asset_upload_batch_active = false;
+		if (!submit_on_exit_) return;
 		if (auto backend = EngineContext::rhi()) {
 			EngineContext::run_device_task([backend] { backend->get_immediate_command()->submit_pending(); });
 		}
@@ -48,6 +55,7 @@ public:
 
 private:
 	bool owns_batch_;
+	bool submit_on_exit_;
 };
 }
 
@@ -84,6 +92,72 @@ struct AssetFile : public AssetHeader {
 	}
 };
 
+namespace {
+namespace asset_json = CEREAL_RAPIDJSON_NAMESPACE;
+
+class JsonAssetHeaderReader : public asset_json::BaseReaderHandler<asset_json::UTF8<>, JsonAssetHeaderReader> {
+public:
+    JsonAssetHeaderReader(AssetUID& header, AssetDeps* dependencies) : header_(header), dependencies_(dependencies) {}
+
+    bool Default() { return false; }
+    bool StartObject() {
+        if (state_ != State::Root) return false;
+        state_ = State::UidKey;
+        return true;
+    }
+    bool Key(const char* text, asset_json::SizeType length, bool) {
+        const std::string_view key(text, length);
+        if (state_ == State::UidKey && key == "uid") {
+            state_ = State::UidValue;
+            return true;
+        }
+        if (state_ == State::DepsKey && key == "deps") {
+            state_ = State::DepsArray;
+            return true;
+        }
+        return false;
+    }
+    bool String(const char* text, asset_json::SizeType length, bool) {
+        if (state_ == State::UidValue) {
+            header_.uid = UID(std::string(text, length));
+            state_ = dependencies_ ? State::DepsKey : State::Complete;
+            return state_ == State::DepsKey;
+        }
+        if (state_ != State::DepsValues) return false;
+        dependencies_->emplace_back(std::string(text, length));
+        return true;
+    }
+    bool StartArray() {
+        if (state_ != State::DepsArray) return false;
+        state_ = State::DepsValues;
+        return true;
+    }
+    bool EndArray(asset_json::SizeType) {
+        if (state_ == State::DepsValues) state_ = State::Complete;
+        return false;
+    }
+    bool complete() const { return state_ == State::Complete; }
+
+private:
+    enum class State { Root, UidKey, UidValue, DepsKey, DepsArray, DepsValues, Complete };
+    State state_ = State::Root;
+    AssetUID& header_;
+    AssetDeps* dependencies_;
+};
+
+bool read_json_asset_header(std::istream& stream, AssetUID& header, AssetDeps* dependencies) {
+    std::array<char, 4096> buffer;
+    asset_json::IStreamWrapper input(stream, buffer.data(), buffer.size());
+    JsonAssetHeaderReader handler(header, dependencies);
+    asset_json::Reader reader;
+    const auto result = reader.Parse(input, handler);
+    if (!handler.complete() || result.Code() != asset_json::kParseErrorTermination) return false;
+
+    asset_json::SkipWhitespace(input);
+    return input.Peek() == ',' || input.Peek() == '}';
+}
+} // namespace
+
 template <typename T, typename Func>
 static auto with_asset_read(const fs::path &path, Func &&func)
 		-> std::invoke_result_t<Func, T &&> {
@@ -102,6 +176,16 @@ static auto with_asset_read(const fs::path &path, Func &&func)
 				cereal::BinaryInputArchive ar(ifs);
 				data_container.serialize(ar);
 			} else if (ext == ".asset") {
+				if constexpr (std::is_same_v<T, AssetUID> || std::is_same_v<T, AssetHeader>) {
+					AssetDeps* dependencies = nullptr;
+					if constexpr (std::is_same_v<T, AssetHeader>) dependencies = &data_container.deps;
+					if (read_json_asset_header(ifs, data_container, dependencies)) return func(std::move(data_container));
+
+					// The archive also accepts hand-edited files with the metadata fields out of order.
+					data_container = {};
+					ifs.clear();
+					ifs.seekg(0);
+				}
 				cereal::JSONInputArchive ar(ifs);
 				data_container.serialize(ar);
 			} else {
@@ -150,15 +234,7 @@ static void with_asset_write(const fs::path &path, Func &&func) {
 	}
 }
 
-template <typename T>
-static std::shared_future<T> make_ready_future(const T &value) {
-	std::promise<T> promise;
-	promise.set_value(value);
-	return promise.get_future().share();
-}
-
 struct AssetManager::LoadTask {
-	UID uid;
 	fs::path disk_path;
 	std::once_flag read_once;
 	std::promise<AssetRef> promise;
@@ -166,30 +242,41 @@ struct AssetManager::LoadTask {
 };
 
 AssetManager::~AssetManager() {
-	std::vector<std::shared_future<AssetRef>> futures;
-	{
-		std::scoped_lock lock(asset_mutex_);
-		for (const auto &entry : pending_assets_) {
-			futures.push_back(entry.second->future);
-		}
-	}
-	for (const auto &future : futures) {
-		future.wait();
-	}
+    std::vector<std::shared_future<void>> loads;
+    {
+        std::scoped_lock lock(asset_mutex_);
+        loads = std::move(active_loads_);
+    }
+    for (const auto& load : loads) load.wait();
 }
 
-void AssetManager::init(const fs::path &game_path) {
-	engine_path_ = utils::get_engine_path() / "assets";
-	game_path_ = game_path.empty() ? engine_path_ : fs::absolute(game_path) / "assets";
+void AssetManager::init(const fs::path& game_path, const fs::path& game_pack) {
+    engine_path_ = utils::get_engine_path() / "assets";
+    game_path_ = game_path.empty() ? engine_path_ : fs::absolute(game_path) / "assets";
+    game_pack_.reset();
+    const auto scan_loose_assets = [&](const fs::path& path) {
+        if (fs::exists(path)) {
+            scan_directory(path);
+        } else {
+            fs::create_directories(path);
+            INFO(LogAsset, "Created asset directory: {}", path.string());
+        }
+    };
+    scan_loose_assets(engine_path_);
+    if (game_path.empty()) return;
 
-	for (const auto &p : game_path == fs::path{} ? std::vector<fs::path>{ engine_path_ } : std::vector<fs::path>{ engine_path_, game_path_ }) {
-		if (fs::exists(p)) {
-			scan_directory(p);
-		} else {
-			fs::create_directories(p);
-			INFO(LogAsset, "Created asset directory: {}", p.string());
-		}
-	}
+    if (!game_pack.empty()) {
+        game_pack_ = AssetPack::open(game_pack);
+        if (!game_pack_) WARN(LogAsset, "Could not mount asset pack {}, scanning loose assets", game_pack.string());
+    }
+    if (game_pack_) {
+        std::scoped_lock lock(asset_mutex_);
+        for (const auto& [uid, entry] : game_pack_->entries()) {
+            register_path_internal(uid, (game_path_ / entry.path).generic_string());
+        }
+    } else if (game_path_ != engine_path_) {
+        scan_loose_assets(game_path_);
+    }
 }
 
 void AssetManager::tick() {}
@@ -210,6 +297,104 @@ static AssetRef load_from_disk(const fs::path &path) {
 	return with_asset_read<AssetFile>(path, [](AssetFile &&file) -> AssetRef {
 		return file.asset;
 	});
+}
+
+const AssetPackEntry* AssetManager::find_packed_asset(const UID& uid) const {
+    if (!game_pack_) return nullptr;
+    const auto& entries = game_pack_->entries();
+    auto found = entries.find(uid);
+    return found == entries.end() ? nullptr : &found->second;
+}
+
+static void read_archive(std::istream& input, bool json, AssetFile& file) {
+    if (json) {
+        cereal::JSONInputArchive archive(input);
+        file.serialize(archive);
+    } else {
+        cereal::BinaryInputArchive archive(input);
+        file.serialize(archive);
+    }
+}
+
+static void compact_asset_json(std::string& json) {
+    // Preserve literal numbers and transform strings when removing archive indentation.
+    auto next = json.begin();
+    bool quoted = false;
+    bool escaped = false;
+    for (char value : json) {
+        if (!quoted && (value == ' ' || value == '\t' || value == '\r' || value == '\n')) continue;
+        *next++ = value;
+        if (value == '"' && !escaped) quoted = !quoted;
+        escaped = quoted && !escaped && value == '\\';
+    }
+    json.erase(next, json.end());
+}
+
+bool AssetManager::cook_game_pack(const std::string& root_path, const fs::path& output) {
+    if (game_pack_) return false;
+    AssetPackWriter pack(output);
+    if (!pack.is_open()) return false;
+
+    std::unordered_set<UID> visiting, written;
+    const auto cook = [&](auto&& visit, const UID& uid) -> bool {
+        if (uid.is_empty() || written.contains(uid)) return true;
+        fs::path path;
+        {
+            std::scoped_lock lock(asset_mutex_);
+            const auto found = uid_to_path_.find(uid);
+            if (found == uid_to_path_.end()) {
+                ERR(LogAsset, "Asset {} has no path while cooking {}", uid.to_string(), root_path);
+                return false;
+            }
+            path = found->second;
+        }
+        const auto relative_path = path.lexically_relative(game_path_);
+        // Engine assets remain available through the engine asset directory.
+        if (relative_path.empty() || *relative_path.begin() == "..") return true;
+        if (!visiting.insert(uid).second) return false;
+
+        const bool json = path.extension() == ".asset";
+        std::ifstream input(path, std::ios::binary);
+        if (!input) return false;
+        std::string bytes(std::istreambuf_iterator<char>{input}, {});
+        if (bytes.empty()) return false;
+        AssetFile file;
+        try {
+            AssetPackBuffer buffer({bytes.data(), bytes.size()});
+            std::istream archive_input(&buffer);
+            read_archive(archive_input, json, file);
+        } catch (const std::exception& error) {
+            ERR(LogAsset, "Could not read asset {} to cook it: {}", path.string(), error.what());
+            return false;
+        }
+        if (!file.asset || file.uid != uid || file.asset->get_uid() != uid) return false;
+        for (const auto& child : file.deps) {
+            if (!visit(visit, child)) return false;
+        }
+
+        auto& output = pack.output();
+        const auto start = output.tellp();
+        if (!json && file.asset->get_asset_type() == AssetType::Mesh) {
+            try {
+                cereal::BinaryOutputArchive archive(output);
+                file.serialize(archive);
+            } catch (const std::exception& error) {
+                ERR(LogAsset, "Could not cook asset {}: {}", path.string(), error.what());
+                return false;
+            }
+        } else {
+            if (json) compact_asset_json(bytes);
+            output.write(bytes.data(), bytes.size());
+        }
+        const auto size = output.tellp() - start;
+        if (!output || size <= 0 || !pack.add(uid, {relative_path, std::move(file.deps),
+                static_cast<uint64_t>(start), static_cast<uint64_t>(size)})) return false;
+        visiting.erase(uid);
+        written.insert(uid);
+        return true;
+    };
+    const auto root = get_uid_by_path(root_path);
+    return !root.is_empty() && cook(cook, root) && pack.finish();
 }
 
 void AssetManager::perform_save_to_disk(AssetRef asset, const fs::path &phys_path) {
@@ -238,103 +423,315 @@ void AssetManager::perform_save_to_disk(AssetRef asset, const fs::path &phys_pat
 	register_asset(asset, phys_path.generic_string());
 }
 
-void AssetManager::collect_dependencies_recursive(UID uid, std::vector<UID> &sorted_uids, std::unordered_set<UID> &visited) {
-	if (uid.is_empty() || visited.contains(uid)) {
-		return;
-	}
+struct AssetManager::LoadGraph : std::enable_shared_from_this<LoadGraph> {
+    struct Node {
+        fs::path path;
+        AssetDeps dependencies;
+        std::vector<UID> dependents;
+        std::promise<AssetRef> result;
+        std::shared_future<AssetRef> future = result.get_future().share();
+        size_t unresolved_dependencies = 0;
+        bool complete = false;
+    };
 
-	visited.insert(uid);
-	fs::path disk_path;
-	{
-		std::scoped_lock lock(asset_mutex_);
-		if (auto it = uid_to_path_.find(uid); it != uid_to_path_.end()) {
-			disk_path = it->second;
-		}
-	}
-	if (disk_path.empty()) {
-		return;
-	}
-	for (const auto &dep_uid : peek_asset_deps(disk_path)) {
-		collect_dependencies_recursive(dep_uid, sorted_uids, visited);
-	}
-	sorted_uids.push_back(uid);
+    enum class JobType { Header, Payload };
+    struct Job {
+        UID uid;
+        fs::path path;
+        JobType type;
+    };
+    struct UploadPreparation {
+        AssetRef asset;
+        uint64_t bytes;
+    };
+
+    LoadGraph(AssetManager& manager, ThreadPool* pool, UID root, bool prepare_uploads)
+        : manager(manager), pool(pool), root(std::move(root)), prepare_uploads(prepare_uploads),
+          workers(pool ? pool->worker_count() : 1) {}
+
+    Node* discover(const UID& uid) {
+        if (uid.is_empty()) return nullptr;
+        if (auto found = nodes.find(uid); found != nodes.end()) return &found->second;
+
+        fs::path path;
+        {
+            std::scoped_lock lock(manager.asset_mutex_);
+            auto found = manager.uid_to_path_.find(uid);
+            if (found == manager.uid_to_path_.end() || found->second.empty()) return nullptr;
+            path = found->second;
+        }
+        auto& node = nodes.try_emplace(uid).first->second;
+        node.path = std::move(path);
+        ready_headers.push_back(uid);
+        return &node;
+    }
+
+    void finish_header(const UID& uid, const AssetDeps& dependencies) {
+        std::scoped_lock lock(mutex);
+        auto& node = nodes.at(uid);
+        for (const auto& dependency : dependencies) {
+            auto* child = discover(dependency);
+            if (!child) continue;
+            node.dependencies.push_back(dependency);
+            if (!child->complete) {
+                ++node.unresolved_dependencies;
+                child->dependents.push_back(uid);
+            }
+        }
+        if (node.unresolved_dependencies == 0) ready_payloads.push_back(uid);
+        --running_headers;
+        if (running_headers == 0 && ready_headers.empty()) {
+            ProfileSession::instance().end_operation(dependency_scan);
+            state_changed.notify_all();
+        }
+    }
+
+    void finish_payload(const UID& uid, AssetRef asset) {
+        std::scoped_lock lock(mutex);
+        auto& node = nodes.at(uid);
+        node.complete = true;
+        if (prepare_uploads && uid != root && node.dependencies.empty()) {
+            if (manager.is_ready_for_upload(asset)) {
+                ready_uploads.push_back(asset);
+                if (ready_uploads.size() == min_upload_batch) state_changed.notify_all();
+            } else if (const auto* texture = dynamic_cast<const Texture*>(asset.get()); texture && !texture->is_initialized()) {
+                if (const auto bytes = texture->upload_preparation_size()) deferred_uploads.push_back({asset, bytes});
+            }
+        }
+        node.result.set_value(std::move(asset));
+        --running_payloads;
+        for (const auto& parent : node.dependents) {
+            if (--nodes.at(parent).unresolved_dependencies == 0) ready_payloads.push_front(parent);
+        }
+        if (uid == root) {
+            done.set_value();
+            state_changed.notify_all();
+        }
+    }
+
+    void execute(const Job& job) {
+        if (job.type == JobType::Header) {
+            if (const auto* entry = manager.find_packed_asset(job.uid)) {
+                finish_header(job.uid, entry->dependencies);
+            } else {
+                finish_header(job.uid, manager.peek_asset_deps(job.path));
+            }
+        } else {
+            std::optional<ProfileProbe> root_read;
+            if (job.uid == root) root_read.emplace("AssetReadRootPayload", UINT64_MAX);
+            finish_payload(job.uid, manager.read_load_payload(job.uid, job.path, prepare_uploads && job.uid != root));
+        }
+    }
+
+    std::vector<Job> take_jobs() {
+        std::scoped_lock lock(mutex);
+        std::vector<Job> jobs;
+        const size_t pending_headers = running_headers + ready_headers.size();
+        const size_t initial_payload_slots = std::min<size_t>(3, workers > 1 ? workers - 1 : 1);
+        // Reserve workers for outstanding headers and give their slots to payload readers as discovery drains.
+        const size_t payload_limit = workers - std::min(pending_headers, workers - initial_payload_slots);
+        const auto has_slot = [&] { return running_headers + running_payloads < workers; };
+        while (has_slot() && running_payloads < payload_limit && !ready_payloads.empty()) {
+            const auto uid = ready_payloads.front();
+            ready_payloads.pop_front();
+            ++running_payloads;
+            jobs.push_back({uid, nodes.at(uid).path, JobType::Payload});
+        }
+        while (has_slot() && !ready_headers.empty()) {
+            // Follow newly discovered edges before scanning more sibling headers so leaves can start reading sooner.
+            const auto uid = ready_headers.back();
+            ready_headers.pop_back();
+            ++running_headers;
+            jobs.push_back({uid, nodes.at(uid).path, JobType::Header});
+        }
+        if (!running_headers && !running_payloads && ready_headers.empty() && ready_payloads.empty() &&
+            !nodes.at(root).complete) {
+            ERR(LogAsset, "Circular dependency while loading asset {}", root.to_string());
+            for (auto& [uid, node] : nodes) {
+                if (node.complete) continue;
+                node.complete = true;
+                node.result.set_value(nullptr);
+            }
+            done.set_value();
+            state_changed.notify_all();
+        }
+        return jobs;
+    }
+
+    void dispatch() {
+        for (auto& job : take_jobs()) {
+            pool->enqueue([graph = shared_from_this(), job = std::move(job)] {
+                graph->execute(job);
+                graph->dispatch();
+            });
+        }
+    }
+
+    void start() {
+        dependency_scan = ProfileSession::instance().begin_operation("AssetResolveDependencies");
+        dependency_scan.context = ProfileSession::context();
+        if (pool) {
+            dispatch();
+        } else {
+            // Calls from a pool worker drain their graph inline.
+            for (auto jobs = take_jobs(); !jobs.empty(); jobs = take_jobs())
+                for (const auto& job : jobs) execute(job);
+        }
+    }
+
+    void stream_uploads() {
+        if (!prepare_uploads) return;
+        std::vector<AssetRef> batch;
+        batch.reserve(max_upload_batch);
+        while (true) {
+            {
+                std::unique_lock lock(mutex);
+                if (!nodes.at(root).complete && ready_uploads.size() < min_upload_batch) {
+                    ProfileProbe probe("AssetWaitReads", UINT64_MAX);
+                    state_changed.wait(lock, [&] {
+                        return nodes.at(root).complete || ready_uploads.size() >= min_upload_batch;
+                    });
+                }
+                if (ready_uploads.empty()) break;
+                while (!ready_uploads.empty() && batch.size() < max_upload_batch) {
+                    batch.push_back(std::move(ready_uploads.front()));
+                    ready_uploads.pop_front();
+                }
+            }
+            manager.initialize_upload_batch(batch);
+            batch.clear();
+        }
+        prepare_deferred_uploads(batch);
+    }
+
+    void prepare_deferred_uploads(std::vector<AssetRef>& batch) {
+        if (deferred_uploads.empty()) return;
+        ProfileProbe probe("AssetPrepareDeferredUploads", UINT64_MAX);
+        std::ranges::sort(deferred_uploads, std::greater<>{}, &UploadPreparation::bytes);
+        std::vector<std::future<void>> jobs;
+        jobs.reserve(workers);
+        for (size_t next = 0; next < deferred_uploads.size();) {
+            uint64_t bytes = 0;
+            while (next < deferred_uploads.size() && jobs.size() < workers) {
+                const auto& upload = deferred_uploads[next];
+                if (upload.bytes > Texture::prepared_upload_budget - bytes) break;
+                bytes += upload.bytes;
+                batch.push_back(upload.asset);
+                jobs.push_back(pool->enqueue([asset = upload.asset] {
+                    auto& texture = static_cast<Texture&>(*asset);
+                    std::unique_lock lock(texture.init_mutex_, std::try_to_lock);
+                    if (lock && !texture.is_initialized() && !texture.prepared_device_upload_)
+                        texture.prepare_device_upload();
+                }));
+                ++next;
+            }
+            for (auto& job : jobs) job.wait();
+            manager.initialize_upload_batch(batch);
+            batch.clear();
+            jobs.clear();
+        }
+    }
+
+    std::vector<std::shared_future<AssetRef>> ordered_futures() {
+        std::unique_lock lock(mutex);
+        state_changed.wait(lock, [&] { return running_headers == 0 && ready_headers.empty(); });
+
+        std::unordered_set<UID> seen;
+        std::vector<std::shared_future<AssetRef>> ordered;
+        ordered.reserve(nodes.size());
+        const auto append = [&](auto&& visit, const UID& uid) -> void {
+            if (!seen.insert(uid).second) return;
+            const auto& node = nodes.at(uid);
+            for (const auto& dependency : node.dependencies) visit(visit, dependency);
+            ordered.push_back(node.future);
+        };
+        append(append, root);
+        return ordered;
+    }
+
+    AssetManager& manager;
+    ThreadPool* pool;
+    const UID root;
+    const bool prepare_uploads;
+    const size_t workers;
+    static constexpr size_t min_upload_batch = 8;
+    static constexpr size_t max_upload_batch = 32;
+    std::mutex mutex;
+    std::condition_variable state_changed;
+    std::unordered_map<UID, Node> nodes;
+    std::vector<UID> ready_headers;
+    std::deque<UID> ready_payloads;
+    std::deque<AssetRef> ready_uploads;
+    std::vector<UploadPreparation> deferred_uploads;
+    size_t running_headers = 0, running_payloads = 0;
+    ProfileSpan dependency_scan;
+    std::promise<void> done;
+};
+
+AssetRef AssetManager::read_load_payload(const UID& uid, const fs::path& path, bool prepare_uploads) {
+    std::shared_ptr<LoadTask> task;
+    {
+        std::scoped_lock lock(asset_mutex_);
+        if (auto cached = assets_.find(uid); cached != assets_.end()) return cached->second;
+        if (auto pending = pending_assets_.find(uid); pending != pending_assets_.end()) {
+            task = pending->second;
+        } else {
+            task = std::make_shared<LoadTask>();
+            task->disk_path = path;
+            pending_assets_.emplace(uid, task);
+        }
+    }
+
+    std::call_once(task->read_once, [&] {
+        AssetRef loaded;
+        if (const auto* entry = find_packed_asset(uid)) {
+            ProfileProbe probe("AssetReadPackedPayload", UINT64_MAX);
+            AssetPackBuffer buffer(game_pack_->payload(*entry));
+            std::istream stream(&buffer);
+            try {
+                AssetFile file;
+                read_archive(stream, game_pack_->is_json(*entry), file);
+                if (file.uid == uid) loaded = std::move(file.asset);
+            } catch (const std::exception& error) {
+                ERR(LogAsset, "Packed asset read error {}: {}", task->disk_path.string(), error.what());
+            }
+        } else {
+            loaded = load_from_disk(task->disk_path);
+        }
+        if (prepare_uploads && loaded && loaded->get_asset_type() == AssetType::Texture) {
+            if (auto* texture = dynamic_cast<Texture*>(loaded.get())) texture->prepare_device_upload();
+        }
+        std::scoped_lock lock(asset_mutex_);
+        if (auto cached = assets_.find(uid); cached != assets_.end()) {
+            loaded = cached->second;
+        } else if (loaded) {
+            assets_.emplace(uid, loaded);
+        }
+        task->promise.set_value(std::move(loaded));
+        pending_assets_.erase(uid);
+    });
+    return task->future.get();
 }
 
 std::vector<std::shared_future<AssetRef>> AssetManager::enqueue_load_task(UID uid) {
-	// Resolve Dependencies
-	std::vector<UID> load_order;
-	std::unordered_set<UID> visited;
-	{
-		ProfileProbe probe("AssetResolveDependencies", UINT64_MAX);
-		collect_dependencies_recursive(uid, load_order, visited); // include self
-	}
+    auto graph = begin_load(uid, false);
+    return graph ? graph->ordered_futures() : std::vector<std::shared_future<AssetRef>>{};
+}
 
-	// A pool worker must be able to finish its reads even when other workers are waiting.
-	auto *pool = EngineContext::get_thread_role() == EngineContext::ThreadRole::Worker
-		? nullptr : EngineContext::thread_pool();
-	std::vector<std::shared_future<AssetRef>> futures;
-	futures.reserve(load_order.size());
-
-	// Phase 1: Under lock, plan all tasks and collect paths
-	std::vector<std::shared_ptr<LoadTask>> tasks_to_execute;
-
-	{
-		std::scoped_lock lock(asset_mutex_);
-		for (const auto &dep_uid : load_order) {
-			// Skip if already ready or processing
-			if (assets_.count(dep_uid)) {
-				futures.push_back(make_ready_future(assets_[dep_uid]));
-				continue;
-			}
-			if (auto pending = pending_assets_.find(dep_uid); pending != pending_assets_.end()) {
-				futures.push_back(pending->second->future);
-				if (!pool) {
-					tasks_to_execute.push_back(pending->second);
-				}
-				continue;
-			}
-			auto path = uid_to_path_.find(dep_uid);
-			if (path == uid_to_path_.end()) {
-				ERR(LogAsset, "Asset UID {} has no registered path.", dep_uid.to_string());
-				futures.push_back(make_ready_future<AssetRef>(nullptr));
-				continue;
-			}
-
-			auto task = std::make_shared<LoadTask>();
-			task->uid = dep_uid;
-			task->disk_path = path->second;
-			pending_assets_.emplace(dep_uid, task);
-			futures.push_back(task->future);
-			tasks_to_execute.push_back(std::move(task));
-		}
-	} // unlock
-
-	// Phase 2: Execute all load tasks without holding the lock
-	for (auto &task : tasks_to_execute) {
-		auto task_lambda = [this, task]() {
-			std::call_once(task->read_once, [&]() {
-				AssetRef loaded = load_from_disk(task->disk_path);
-				{
-					std::scoped_lock lock(asset_mutex_);
-					if (auto cached = assets_.find(task->uid); cached != assets_.end()) {
-						loaded = cached->second;
-					} else if (loaded) {
-						assets_.emplace(task->uid, loaded);
-					}
-					pending_assets_.erase(task->uid);
-				}
-				task->promise.set_value(loaded);
-			});
-		};
-
-		if (pool) {
-			pool->enqueue(std::move(task_lambda));
-		} else {
-			task_lambda();
-		}
-	}
-
-	return futures;
+std::shared_ptr<AssetManager::LoadGraph> AssetManager::begin_load(UID uid, bool prepare_uploads) {
+    auto* pool = EngineContext::get_thread_role() == EngineContext::ThreadRole::Worker
+        ? nullptr : EngineContext::thread_pool();
+    auto graph = std::make_shared<LoadGraph>(*this, pool, uid, prepare_uploads && pool && EngineContext::rhi());
+    if (!graph->discover(uid)) return {};
+    {
+        std::scoped_lock lock(asset_mutex_);
+        std::erase_if(active_loads_, [](const auto& load) {
+            return load.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        });
+        active_loads_.push_back(graph->done.get_future().share());
+    }
+    graph->start();
+    return graph;
 }
 
 AssetRef AssetManager::load_asset_blocking(UID uid) {
@@ -357,22 +754,16 @@ AssetRef AssetManager::load_asset_blocking(UID uid) {
 		return result;
 	}
 
-	auto futures = enqueue_load_task(uid);
-	AssetUploadBatch upload_batch(futures.size() > 1);
-	for (auto &fut : futures) {
-		if (fut.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
-			ProfileProbe probe("AssetWaitReads", UINT64_MAX);
-			fut.wait();
-		}
-		auto asset = fut.get();
-		if (!asset) continue;
+    if (auto graph = begin_load(uid, true)) {
+        graph->stream_uploads();
+        const auto futures = graph->ordered_futures();
+		AssetUploadBatch upload_batch(futures.size() > 1);
+		for (const auto& future : futures) {
+			const auto& asset = future.get();
+			if (!asset) continue;
+			if (asset->get_uid() == uid) result = asset;
 
-		if (asset->get_uid() == uid) {
-			result = asset;
-		}
-
-		if (!asset->is_initialized()) {
-			initialize_loaded_asset(asset);
+			if (!asset->is_initialized()) initialize_loaded_asset(asset);
 		}
 	}
 	if (result == nullptr) {
@@ -381,12 +772,33 @@ AssetRef AssetManager::load_asset_blocking(UID uid) {
 	return result;
 }
 
-void AssetManager::initialize_loaded_asset(const AssetRef &asset) {
+bool AssetManager::is_ready_for_upload(const AssetRef& asset) {
+    if (!asset || asset->is_initialized()) return false;
+    if (asset->get_asset_type() == AssetType::Mesh) return true;
+    const auto* texture = dynamic_cast<const Texture*>(asset.get());
+    return texture && texture->prepared_device_upload_;
+}
+
+void AssetManager::initialize_upload_batch(const std::vector<AssetRef>& ready) {
+    if (!std::ranges::any_of(ready, is_ready_for_upload)) return;
+
+    ProfileProbe probe("AssetInitializeUploadBatch", UINT64_MAX);
+    EngineContext::run_device_task([&] {
+        AssetUploadBatch batch(true, false);
+        for (const auto& asset : ready) {
+            if (is_ready_for_upload(asset)) initialize_loaded_asset(asset, false);
+        }
+    });
+}
+
+void AssetManager::initialize_loaded_asset(const AssetRef &asset, bool wait_for_initialization) {
     ProfileProbe probe("AssetInitialize", UINT64_MAX);
 	if (asset->is_initialized()) {
 		return;
 	}
-	std::scoped_lock lock(asset->init_mutex_);
+	std::unique_lock lock(asset->init_mutex_, std::defer_lock);
+	if (wait_for_initialization) lock.lock();
+	else if (!lock.try_lock()) return;
 	if (!asset->is_initialized()) {
 		asset->on_load_asset();
 		asset->mark_initialized();

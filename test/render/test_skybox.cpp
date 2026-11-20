@@ -13,6 +13,8 @@
 #include "engine/function/render/render_system/render_system.h"
 #include "engine/function/asset/asset_manager.h"
 #include "engine/core/log/Log.h"
+#include <algorithm>
+#include <array>
 
 /**
  * @file test/render/test_cosmic_skybox.cpp
@@ -87,5 +89,42 @@ TEST_CASE("Cosmic Skybox Rendering", "[skybox]") {
     REQUIRE(test_utils::RenderTestApp::run(config, screenshot));
     CHECK(test_utils::calculate_average_brightness(screenshot) > 1.0f);
 
+    test_utils::TestContext::reset();
+}
+
+TEST_CASE("Baked cube texture reload preserves the bytes of all six faces", "[skybox][asset_load]") {
+    test_utils::TestContext::reset();
+    constexpr uint32_t width = 5;
+    constexpr uint32_t layers = 6;
+    std::array<uint8_t, width * width * layers * 8> expected{};
+    for (size_t i = 0; i < expected.size(); ++i) expected[i] = static_cast<uint8_t>(i * 17 + i / 8);
+
+    auto cube = std::make_shared<Texture>(TextureType::TextureCube, FORMAT_R16G16B16A16_SFLOAT,
+        Extent3D{width, width, 1}, layers, 1);
+    REQUIRE(cube->texture_);
+    cube->set_data(expected.data(), static_cast<uint32_t>(expected.size()));
+    REQUIRE(cube->bake_cubemap());
+
+    auto* assets = EngineContext::asset();
+    const std::string path = "/Game/baked-skybox/cube.binasset";
+    assets->save_asset(cube, path);
+    assets->unload_asset(cube->get_uid());
+    cube.reset();
+    auto loaded = assets->load_asset<Texture>(path);
+    REQUIRE(loaded);
+    REQUIRE(loaded->texture_);
+    REQUIRE(loaded->texture_view_);
+
+    auto backend = EngineContext::rhi();
+    auto readback = backend->create_buffer({.size = expected.size(), .memory_usage = MEMORY_USAGE_GPU_TO_CPU});
+    REQUIRE(readback);
+    auto command = backend->get_immediate_command();
+    command->copy_texture_to_buffer(loaded->texture_, {TEXTURE_ASPECT_COLOR, 0, 0, layers}, readback, 0);
+    command->flush();
+    const auto* bytes = static_cast<const uint8_t*>(readback->map());
+    REQUIRE(bytes);
+    CHECK(std::equal(expected.begin(), expected.end(), bytes));
+    readback->unmap();
+    CHECK_FALSE(backend->check_debug_messages("baked cube round trip"));
     test_utils::TestContext::reset();
 }

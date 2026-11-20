@@ -119,7 +119,7 @@ bool EngineContext::render_frame() {
 
 bool EngineContext::wait_for_render() {
     auto* context = instance_.get();
-    if (!context || get_thread_role() == ThreadRole::Device) return true;
+    if (!context || !context->render_system_ || get_thread_role() == ThreadRole::Device) return true;
     std::unique_lock lock(context->pipeline_mutex_);
     while (context->pending_frames_) {
         context->pipeline_cv_.wait_for(lock, std::chrono::milliseconds(1));

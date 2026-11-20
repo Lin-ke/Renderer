@@ -8,15 +8,14 @@ namespace render {
 bool GpuDrivenPass::init() {
     auto backend = EngineContext::rhi();
     if (!backend) return false;
-    const auto shader = [&](const char* entry, ShaderFrequency frequency, const char* profile) {
-        auto source = ShaderUtils::load_shader_source("gpu_driven.hlsl");
-        if (!source) return RHIShaderRef{};
-        return backend->create_shader({.frequency = frequency, .code = backend->compile_shader(source->c_str(), entry, profile)});
+    const auto shader = [&](const char* entry, ShaderFrequency frequency) {
+        return backend->create_shader({.entry = entry, .frequency = frequency,
+            .code = ShaderUtils::load_builtin_shader("gpu_driven", entry)});
     };
-    const auto reset = shader("ResetCS", SHADER_FREQUENCY_COMPUTE, "cs_5_0");
-    const auto cull = shader("CullCS", SHADER_FREQUENCY_COMPUTE, "cs_5_0");
-    const auto vertex = shader("VSMain", SHADER_FREQUENCY_VERTEX, "vs_5_0");
-    const auto fragment = shader("PSMain", SHADER_FREQUENCY_FRAGMENT, "ps_5_0");
+    const auto reset = shader("ResetCS", SHADER_FREQUENCY_COMPUTE);
+    const auto cull = shader("CullCS", SHADER_FREQUENCY_COMPUTE);
+    const auto vertex = shader("VSMain", SHADER_FREQUENCY_VERTEX);
+    const auto fragment = shader("PSMain", SHADER_FREQUENCY_FRAGMENT);
     if (!reset || !cull || !vertex || !fragment) return false;
     RHIRootSignatureInfo reset_layout, cull_layout, raster_layout;
     reset_layout.add_entry_from_reflect(reset); cull_layout.add_entry_from_reflect(cull);
@@ -30,8 +29,7 @@ bool GpuDrivenPass::init() {
     RHIGraphicsPipelineInfo info{};
     info.vertex_shader = vertex; info.fragment_shader = fragment; info.root_signature = raster_root_;
     info.vertex_input_state.vertex_elements = {
-        {.stream_index = 0, .format = FORMAT_R32G32B32_SFLOAT, .stride = sizeof(Vec3), .semantic_name = "POSITION"},
-        {.stream_index = 1, .format = FORMAT_R32_UINT, .stride = sizeof(uint32_t), .use_instance_index = true, .semantic_name = "INSTANCE_ID"}};
+        {.stream_index = 0, .format = FORMAT_R32_UINT, .stride = sizeof(uint32_t), .use_instance_index = true, .semantic_name = "INSTANCE_ID"}};
     info.rasterizer_state.cull_mode = CULL_MODE_NONE;
     info.depth_stencil_state.enable_depth_test = true; info.depth_stencil_state.enable_depth_write = true;
     info.depth_stencil_state.depth_test = COMPARE_FUNCTION_LESS_EQUAL;
@@ -50,31 +48,24 @@ std::shared_ptr<GpuSceneFrame> GpuDrivenPass::build(RDGBuilder& graph, const std
     frame->instances_handle_ = graph.create_buffer("GpuSceneInstances").import(frame->instance_info_, RESOURCE_STATE_COMMON).finish();
     frame->upload_handle_ = graph.create_buffer("GpuSceneUpload").import(frame->upload_info_, RESOURCE_STATE_COMMON).finish();
     frame->view_handle_ = graph.create_buffer("GpuSceneView").import(frame->view_info_, RESOURCE_STATE_COMMON).finish();
-    frame->positions_handle_ = graph.create_buffer("GpuScenePositions").import(frame->position_info_, RESOURCE_STATE_COMMON).finish();
-    frame->indices_handle_ = graph.create_buffer("GpuSceneIndices").import(frame->index_info_, RESOURCE_STATE_COMMON).finish();
     const auto arguments = graph.create_buffer("GpuDrawArguments").size(uint64_t(std::max(1u,frame->instance_count())) * sizeof(RHIIndexedIndirectCommand))
         .allow_read_write().allow_indirect().finish();
     const auto visible_ids = graph.create_buffer("GpuVisibleInstances").size(uint64_t(std::max(1u,frame->instance_count())) * sizeof(uint32_t))
         .stride(sizeof(uint32_t)).allow_read_write().allow_vertex_buffer().finish();
-    const auto counter = graph.create_buffer("GpuDrawCount").size(sizeof(uint32_t)).allow_read_write().allow_indirect().finish();
+    const uint32_t counter_count = std::max(1u, frame->view_.group_count);
+    const auto counter = graph.create_buffer("GpuDrawCount").size(uint64_t(counter_count) * sizeof(uint32_t))
+        .allow_read_write().allow_indirect().finish();
 
     auto upload = graph.create_copy_pass("GpuSceneUpload")
-        .read_buffer(frame->upload_handle_).write_buffer(frame->instances_handle_)
-        .write_buffer(frame->positions_handle_).write_buffer(frame->indices_handle_);
-    for (size_t i = 0; i < frame->sources_.size(); ++i) {
-        auto positions = graph.create_buffer("GpuSourcePositions" + std::to_string(i))
-            .import(frame->sources_[i].positions, RESOURCE_STATE_COMMON).finish();
-        auto indices = graph.create_buffer("GpuSourceIndices" + std::to_string(i))
-            .import(frame->sources_[i].indices, RESOURCE_STATE_COMMON).finish();
-        upload.read_buffer(positions).read_buffer(indices);
-    }
+        .read_buffer(frame->upload_handle_).write_buffer(frame->instances_handle_);
     upload.execute([frame](RDGPassContext context) { frame->record_uploads(context); }).finish();
     graph.create_compute_pass("GpuResetDrawCount").root_signature(reset_root_)
+        .read(0,0,0,frame->view_handle_)
         .read_write(0,2,0,counter)
-        .execute([pipeline = reset_pipeline_](RDGPassContext context) {
+        .execute([pipeline = reset_pipeline_, counter_count](RDGPassContext context) {
             context.command->set_compute_pipeline(pipeline);
             context.command->bind_descriptor_set(context.descriptors[0],0);
-            context.command->dispatch(1,1,1);
+            context.command->dispatch((counter_count + 63) / 64,1,1);
         }).finish();
     graph.create_compute_pass("GpuCullAndBuildArgs").root_signature(cull_root_)
         .read(0,0,0,frame->view_handle_)
@@ -85,24 +76,36 @@ std::shared_ptr<GpuSceneFrame> GpuDrivenPass::build(RDGBuilder& graph, const std
             context.command->bind_descriptor_set(context.descriptors[0],0);
             if (count) context.command->dispatch((count+63)/64,1,1);
         }).finish();
-    graph.create_render_pass("GpuDrivenRaster").root_signature(raster_root_)
+    auto raster = graph.create_render_pass("GpuDrivenRaster").root_signature(raster_root_)
         .read(0,0,0,frame->view_handle_)
         .read(0,0,0,frame->instances_handle_,0,0,RESOURCE_TYPE_BUFFER)
-        .vertex_read(frame->positions_handle_).vertex_read(visible_ids).index_read(frame->indices_handle_)
+        .vertex_read(visible_ids)
         .indirect_read(arguments).indirect_read(counter)
         .color(0,color,ATTACHMENT_LOAD_OP_CLEAR,ATTACHMENT_STORE_OP_STORE,{0,0,0,1})
-        .depth_stencil(depth,ATTACHMENT_LOAD_OP_CLEAR,ATTACHMENT_STORE_OP_STORE,1,0)
-        .execute([frame, pipeline = raster_pipeline_, extent, arguments, visible_ids, counter](RDGPassContext context) {
+        .depth_stencil(depth,ATTACHMENT_LOAD_OP_CLEAR,ATTACHMENT_STORE_OP_STORE,1,0);
+    for (const auto& group : frame->groups_) {
+        const auto positions = graph.create_buffer("GeometryPositions").import(group.positions, RESOURCE_STATE_COMMON).finish();
+        raster.read(0,1,0,positions,0,0,RESOURCE_TYPE_BUFFER).index_read(group.indices);
+    }
+    raster.execute([frame, pipeline = raster_pipeline_, extent, arguments, visible_ids, counter](RDGPassContext context) {
             auto command = context.command;
+            if (frame->groups_.empty()) return;
             command->set_graphics_pipeline(pipeline);
             command->set_viewport({0,0},{extent.width,extent.height});
             command->set_scissor({0,0},{extent.width,extent.height});
-            command->bind_vertex_buffer(context.builder->resolve(frame->positions_handle_),0,0);
-            command->bind_vertex_buffer(context.builder->resolve(visible_ids),1,0);
-            command->bind_index_buffer(context.builder->resolve(frame->indices_handle_),0);
-            command->bind_descriptor_set(context.descriptors[0],0);
-            command->draw_indexed_indirect({.arguments = context.builder->resolve(arguments), .max_draw_count = frame->instance_count(),
-                .count_buffer = context.builder->resolve(counter)});
+            command->bind_vertex_buffer(context.builder->resolve(visible_ids),0,0);
+            auto descriptors = context.descriptors[0];
+            auto args = context.builder->resolve(arguments);
+            auto counts = context.builder->resolve(counter);
+            for (size_t i = 0; i < frame->groups_.size(); ++i) {
+                const auto& group = frame->groups_[i];
+                descriptors->write_buffer(1, group.positions, RESOURCE_TYPE_BUFFER);
+                command->bind_descriptor_set(descriptors,0);
+                command->bind_index_buffer(group.indices,0);
+                command->draw_indexed_indirect({.arguments = args,
+                    .offset = uint64_t(group.first_draw) * sizeof(RHIIndexedIndirectCommand),
+                    .max_draw_count = group.capacity, .count_buffer = counts, .count_offset = i * sizeof(uint32_t)});
+            }
         }).finish();
     return frame;
 }
