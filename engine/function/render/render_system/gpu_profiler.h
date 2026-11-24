@@ -33,9 +33,11 @@ struct GPUTimingResult {
     uint32_t pass_id = UINT32_MAX;
     float offset_ms = 0.0f;
     GPUPipelineStatistics pipeline_statistics;
+    std::string queue = "graphics";
+    bool offset_valid = true;
     template<class Archive> void serialize(Archive& ar) {
         ar(CEREAL_NVP(name), CEREAL_NVP(time_ms), CEREAL_NVP(pass_id), CEREAL_NVP(offset_ms),
-            CEREAL_NVP(pipeline_statistics));
+            CEREAL_NVP(pipeline_statistics), CEREAL_NVP(queue), CEREAL_NVP(offset_valid));
     }
 };
 

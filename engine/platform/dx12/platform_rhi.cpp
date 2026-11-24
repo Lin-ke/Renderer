@@ -6,6 +6,7 @@
 #include <imgui_impl_win32.h>
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <limits>
 
 DEFINE_LOG_TAG(LogDX12, "DX12RHI");
@@ -122,18 +123,40 @@ DX12Backend::DX12Backend(const RHIBackendInfo& info) : RHIBackend(info) {
         if (!check_hr(D3D12CreateDevice(adapter_.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device_)), "Create D3D12 device")) return;
     }
     device_.As(&info_queue_);
+    D3D12_FEATURE_DATA_SHADER_MODEL shader_model{D3D_SHADER_MODEL_6_6};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
+    const bool shader_model_6_6 = SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shader_model, sizeof(shader_model))) &&
+        shader_model.HighestShaderModel >= D3D_SHADER_MODEL_6_6;
+    directly_indexed_resources_ = shader_model_6_6 &&
+        SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))) &&
+        options.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_3;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 options1{};
+    int64_buffer_atomics_ = shader_model_6_6 &&
+        SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &options1, sizeof(options1))) && options1.Int64ShaderOps;
     D3D12_COMMAND_QUEUE_DESC queue = {};
     queue.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     if (!check_hr(device_->CreateCommandQueue(&queue, IID_PPV_ARGS(&command_queue_)), "Create command queue")) return;
+    queue.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    if (FAILED(device_->CreateCommandQueue(&queue, IID_PPV_ARGS(&compute_queue_))) ||
+        FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&graphics_to_compute_))) ||
+        FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&compute_to_graphics_)))) {
+        compute_queue_.Reset();
+        graphics_to_compute_.Reset();
+        compute_to_graphics_.Reset();
+    } else {
+        command_queue_->SetName(L"Graphics");
+        compute_queue_->SetName(L"Async Compute");
+    }
     device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&internal_fence_));
     internal_fence_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     rtv_allocator_.init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 32768, false);
     dsv_allocator_.init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 16384, false);
     cpu_srv_uav_allocator_.init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 131072, false);
     cpu_sampler_allocator_.init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2048, false);
-    gpu_srv_uav_heap_.init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 262144, true);
+    const uint32_t indexed_descriptors = directly_indexed_resources_ ? GPU_INDEXED_SRV_END - GPU_SRV_UAV_RESERVED_COUNT : 0;
+    gpu_srv_uav_heap_.init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 262144 + indexed_descriptors, true);
     gpu_sampler_heap_.init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2048, true);
-    gpu_srv_uav_heap_.reset(GPU_SRV_UAV_RESERVED_COUNT);
+    gpu_srv_uav_heap_.reset(directly_indexed_resources_ ? GPU_INDEXED_SRV_END : GPU_SRV_UAV_RESERVED_COUNT);
     create_default_descriptors();
     create_mipmap_pipelines();
 }
@@ -187,11 +210,12 @@ void DX12Backend::prepare_submission() {
         wait_for_fence(batch.fence);
     }
     collect_submissions();
-    const auto descriptors = (gpu_srv_uav_heap_.get_max_descriptors() - GPU_SRV_UAV_RESERVED_COUNT) / FRAMES_IN_FLIGHT;
+    const auto reserved = directly_indexed_resources_ ? GPU_INDEXED_SRV_END : GPU_SRV_UAV_RESERVED_COUNT;
+    const auto descriptors = (gpu_srv_uav_heap_.get_max_descriptors() - reserved) / FRAMES_IN_FLIGHT;
     const auto samplers = gpu_sampler_heap_.get_max_descriptors() / FRAMES_IN_FLIGHT;
     const auto upload_bytes = (64ull * 1024 * 1024 / FRAMES_IN_FLIGHT) & ~255ull;
-    gpu_srv_uav_heap_.reset(GPU_SRV_UAV_RESERVED_COUNT + submission_slot_ * descriptors,
-        GPU_SRV_UAV_RESERVED_COUNT + (submission_slot_ + 1) * descriptors);
+    gpu_srv_uav_heap_.reset(reserved + submission_slot_ * descriptors,
+        reserved + (submission_slot_ + 1) * descriptors);
     gpu_sampler_heap_.reset(submission_slot_ * samplers, (submission_slot_ + 1) * samplers);
     dynamic_ring_buffer_.reset(submission_slot_ * upload_bytes, (submission_slot_ + 1) * upload_bytes);
     sampler_tables_.clear();
@@ -206,7 +230,8 @@ void DX12Backend::end_context(DX12CommandContext* context) {
 void DX12Backend::submit(DX12CommandContext* context, bool wait) {
     submit(context ? std::span<DX12CommandContext* const>(&context, 1) : std::span<DX12CommandContext* const>{}, wait);
 }
-bool DX12Backend::submit(std::span<DX12CommandContext* const> requested, bool wait, RHIFenceRef fence, bool include_immediate) {
+bool DX12Backend::submit(std::span<DX12CommandContext* const> requested, bool wait, RHIFenceRef fence, bool include_immediate,
+    std::span<const RHIAsyncComputeSubmission> steps) {
     std::scoped_lock lock(submission_mutex_);
     if (!command_queue_) return false;
     prepare_submission();
@@ -232,14 +257,45 @@ bool DX12Backend::submit(std::span<DX12CommandContext* const> requested, bool wa
             contexts.push_back(context);
         }
     }
-    if (valid && !lists.empty()) {
+    auto& batch = submissions_[submission_slot_];
+    for (auto* context : contexts) {
+        auto& bindings = context->retained_bindings_;
+        batch.resources.insert(batch.resources.end(),
+            std::make_move_iterator(bindings.begin()), std::make_move_iterator(bindings.end()));
+        bindings.clear();
+    }
+    if (valid && !steps.empty()) {
+        const auto execute = [](ID3D12CommandQueue* queue, const RHICommandContextRef& context) {
+            if (!context) return;
+            ID3D12CommandList* list = static_cast<DX12CommandContext*>(context.get())->get_command_list();
+            queue->ExecuteCommandLists(1, &list);
+        };
+        for (const auto& step : steps) {
+            execute(command_queue_.Get(), step.graphics);
+            if (!step.compute) continue;
+            const uint64_t value = ++queue_sync_value_;
+            if (!check_hr(command_queue_->Signal(graphics_to_compute_.Get(), value), "Signal graphics to compute") ||
+                !check_hr(compute_queue_->Wait(graphics_to_compute_.Get(), value), "Compute wait for graphics")) {
+                valid = false;
+                break;
+            }
+            execute(compute_queue_.Get(), step.compute);
+            const bool signaled = check_hr(compute_queue_->Signal(compute_to_graphics_.Get(), value), "Signal compute to graphics");
+            execute(command_queue_.Get(), step.parallel_graphics);
+            if (!signaled || !check_hr(command_queue_->Wait(compute_to_graphics_.Get(), value), "Graphics wait for compute")) {
+                valid = false;
+                break;
+            }
+        }
+    } else if (valid && !lists.empty()) {
         command_queue_->ExecuteCommandLists(UINT(lists.size()), lists.data());
+    }
+    if (valid) {
         for (auto* context : contexts) context->publish_barrier_states();
     }
     ++internal_fence_value_;
     if (!check_hr(command_queue_->Signal(internal_fence_.Get(), internal_fence_value_), "Signal queue fence")) return false;
     if (valid && fence) static_cast<DX12Fence*>(fence.get())->signal(command_queue_.Get());
-    auto& batch = submissions_[submission_slot_];
     batch.fence = internal_fence_value_;
     for (auto* submitted : contexts) {
         submitted->set_submission_fence(internal_fence_value_);
@@ -270,6 +326,7 @@ void DX12Backend::destroy() {
     indirect_signatures_.clear();
     rtv_allocator_.destroy(); dsv_allocator_.destroy(); cpu_srv_uav_allocator_.destroy(); cpu_sampler_allocator_.destroy();
     gpu_srv_uav_heap_.destroy(); gpu_sampler_heap_.destroy();
+    compute_queue_.Reset(); graphics_to_compute_.Reset(); compute_to_graphics_.Reset();
     command_queue_.Reset(); internal_fence_.Reset(); info_queue_.Reset();
     if (internal_fence_event_) CloseHandle(internal_fence_event_);
     internal_fence_event_ = nullptr;
@@ -305,13 +362,43 @@ void DX12Backend::set_name(RHIResourceRef resource, const std::string& name) {
 }
 void DX12Queue::wait_idle() { backend_.submit_and_wait(); }
 bool DX12Queue::submit(std::span<const RHICommandContextRef> contexts, RHIFenceRef fence) {
+    if (info_.type == QUEUE_TYPE_COMPUTE) {
+        std::vector<RHIAsyncComputeSubmission> steps;
+        steps.reserve(contexts.size());
+        for (const auto& context : contexts) steps.push_back({.compute = context});
+        return submit_async(steps, std::move(fence));
+    }
     std::vector<DX12CommandContext*> native;
     native.reserve(contexts.size());
-    for (const auto& context : contexts) native.push_back(static_cast<DX12CommandContext*>(context.get()));
+    for (const auto& context : contexts) {
+        auto* cmd = static_cast<DX12CommandContext*>(context.get());
+        if (!cmd || cmd->get_command_list()->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
+        native.push_back(cmd);
+    }
     return backend_.submit(native, false, std::move(fence), false);
 }
+bool DX12Queue::submit_async(std::span<const RHIAsyncComputeSubmission> steps, RHIFenceRef fence) {
+    if (!backend_.get_compute_queue() || steps.empty()) return false;
+    std::vector<DX12CommandContext*> native;
+    native.reserve(steps.size() * 3);
+    const auto add = [&](const RHICommandContextRef& context, D3D12_COMMAND_LIST_TYPE type) {
+        if (!context) return true;
+        auto* cmd = static_cast<DX12CommandContext*>(context.get());
+        if (cmd->get_command_list()->GetType() != type) return false;
+        native.push_back(cmd);
+        return true;
+    };
+    for (const auto& step : steps) {
+        if ((!step.graphics && !step.compute) || (step.parallel_graphics && !step.compute) ||
+            !add(step.graphics, D3D12_COMMAND_LIST_TYPE_DIRECT) ||
+            !add(step.compute, D3D12_COMMAND_LIST_TYPE_COMPUTE) ||
+            !add(step.parallel_graphics, D3D12_COMMAND_LIST_TYPE_DIRECT)) return false;
+    }
+    return backend_.submit(native, false, std::move(fence), false, steps);
+}
 RHIQueueRef DX12Backend::get_queue(const RHIQueueInfo& info) {
-    // This first backend serializes graphics/compute/transfers on the direct queue.
+    if (info.type == QUEUE_TYPE_COMPUTE)
+        return compute_queue_ ? std::make_shared<DX12Queue>(info, compute_queue_.Get(), *this) : nullptr;
     return std::make_shared<DX12Queue>(info, command_queue_.Get(), *this);
 }
 DX12Surface::DX12Surface(HWND hwnd) : hwnd_(hwnd) {
@@ -323,7 +410,7 @@ RHISurfaceRef DX12Backend::create_surface(void* hwnd) { return std::make_shared<
 RHICommandPoolRef DX12Backend::create_command_pool(const RHICommandPoolInfo& info) { return std::make_shared<DX12CommandPool>(info); }
 RHICommandContextRef DX12Backend::create_command_context(RHICommandPoolRef pool) {
     auto context = std::make_shared<DX12CommandContext>(pool, shared_from_this());
-    if (!context->init()) return nullptr;
+    if (!context->init(pool && pool->queue() ? pool->queue()->type() : QUEUE_TYPE_GRAPHICS)) return nullptr;
     return context;
 }
 
@@ -335,6 +422,14 @@ DX12Swapchain::DX12Swapchain(const RHISwapchainInfo& info, std::shared_ptr<DX12B
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     desc.BufferCount = std::max(2u, info.image_count);
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    ComPtr<IDXGIFactory5> factory5;
+    BOOL allow_tearing = FALSE;
+    if (SUCCEEDED(backend->get_dxgi_factory()->QueryInterface(IID_PPV_ARGS(&factory5))) &&
+        SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allow_tearing, sizeof(allow_tearing))) &&
+        allow_tearing) {
+        desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        present_flags_ = DXGI_PRESENT_ALLOW_TEARING;
+    }
     ComPtr<IDXGISwapChain1> chain;
     auto hwnd = static_cast<DX12Surface*>(info.surface.get())->get_hwnd();
     if (!check_hr(backend->get_dxgi_factory()->CreateSwapChainForHwnd(backend->get_command_queue(), hwnd, &desc, nullptr, nullptr, &chain), "Create swapchain")) return;
@@ -372,7 +467,7 @@ void DX12Swapchain::present(RHISemaphoreRef) {
     }
     if (auto* immediate_ctx = backend->peek_immediate_context(); immediate_ctx && immediate_ctx->is_recording())
         backend->submit(immediate_ctx);
-    check_hr(swap_chain_->Present(1, 0), "Present");
+    check_hr(swap_chain_->Present(0, present_flags_), "Present");
     current_index_ = swap_chain_->GetCurrentBackBufferIndex();
 }
 void DX12Swapchain::destroy() {
@@ -424,6 +519,10 @@ bool DX12RootSignature::init() {
     D3D12_ROOT_SIGNATURE_DESC desc = {};
     desc.NumParameters = UINT(parameters.size()); desc.pParameters = parameters.data();
     desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    if (info_.directly_indexed_resources) {
+        if (!backend->supports_direct_resource_indexing()) return false;
+        desc.Flags |= D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+    }
     ComPtr<ID3DBlob> blob, errors;
     HRESULT hr = D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors);
     if (!check_hr(hr, "Serialize root signature")) { if (errors) ERR(LogDX12, "{}", static_cast<const char*>(errors->GetBufferPointer())); return false; }

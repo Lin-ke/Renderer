@@ -10,18 +10,38 @@ void RDGBufferNode::for_each_pass(const std::function<void(RDGBufferEdgeRef, RDG
     for (auto& edge : OutEdges<RDGBufferEdge>()) func(edge, edge->To<RDGPassNode>());
 }
 
-void RDGPassNode::for_each_texture(const std::function<void(RDGTextureEdgeRef, RDGTextureNodeRef)>& func) {
-    std::vector<RDGTextureEdgeRef> in_textures = InEdges<RDGTextureEdge>();
-    std::vector<RDGTextureEdgeRef> out_textures = OutEdges<RDGTextureEdge>();
+void RDGPassNode::refresh_resource_edges() {
+    const std::array counts{in_edges_.size(), out_edges_.size()};
+    if (cached_edge_counts_ == counts) return;
+    cached_edge_counts_ = counts;
+    texture_edges_.clear();
+    buffer_edges_.clear();
 
-    for (auto& texture_edge : in_textures) func(texture_edge, texture_edge->From<RDGTextureNode>());
-    for (auto& texture_edge : out_textures) func(texture_edge, texture_edge->To<RDGTextureNode>());
+    auto append = [&](DependencyGraph::Edge* raw, bool outgoing) {
+        auto* edge = dynamic_cast<RDGEdge*>(raw);
+        if (!edge) return;
+        if (edge->edge_type() == RDG_EDGE_TYPE_TEXTURE) {
+            if (auto* texture = dynamic_cast<RDGTextureEdge*>(edge)) {
+                auto* node = outgoing ? texture->To<RDGTextureNode>() : texture->From<RDGTextureNode>();
+                texture_edges_.emplace_back(texture, node);
+            }
+        } else if (edge->edge_type() == RDG_EDGE_TYPE_BUFFER) {
+            if (auto* buffer = dynamic_cast<RDGBufferEdge*>(edge)) {
+                auto* node = outgoing ? buffer->To<RDGBufferNode>() : buffer->From<RDGBufferNode>();
+                buffer_edges_.emplace_back(buffer, node);
+            }
+        }
+    };
+    for (auto* edge : in_edges_) append(edge, false);
+    for (auto* edge : out_edges_) append(edge, true);
+}
+
+void RDGPassNode::for_each_texture(const std::function<void(RDGTextureEdgeRef, RDGTextureNodeRef)>& func) {
+    refresh_resource_edges();
+    for (const auto& [edge, node] : texture_edges_) func(edge, node);
 }
 
 void RDGPassNode::for_each_buffer(const std::function<void(RDGBufferEdgeRef, RDGBufferNodeRef)>& func) {
-    std::vector<RDGBufferEdgeRef> in_buffers = InEdges<RDGBufferEdge>();
-    std::vector<RDGBufferEdgeRef> out_buffers = OutEdges<RDGBufferEdge>();
-
-    for (auto& buffer_edge : in_buffers) func(buffer_edge, buffer_edge->From<RDGBufferNode>());
-    for (auto& buffer_edge : out_buffers) func(buffer_edge, buffer_edge->To<RDGBufferNode>());
+    refresh_resource_edges();
+    for (const auto& [edge, node] : buffer_edges_) func(edge, node);
 }

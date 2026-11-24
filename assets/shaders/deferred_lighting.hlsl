@@ -43,7 +43,7 @@ struct PSInput {
 Texture2D g_albedo_ao : register(t0);
 Texture2D g_normal_roughness : register(t1);
 Texture2D g_material : register(t2);
-Texture2D g_position_depth : register(t3);
+Texture2D<float> g_depth : register(t3);
 
 SamplerState g_sampler : register(s0);
 
@@ -231,7 +231,6 @@ float4 PSMain(PSInput input) : SV_TARGET {
     float4 albedo_ao = g_albedo_ao.Sample(g_sampler, input.uv);
     float4 normal_roughness = g_normal_roughness.Sample(g_sampler, input.uv);
     float4 material = g_material.Sample(g_sampler, input.uv);
-    float4 position_depth = g_position_depth.Sample(g_sampler, input.uv);
     
     // Unpack G-Buffer data
     // RT0: Albedo (RGB) + AO (A)
@@ -247,7 +246,11 @@ float4 PSMain(PSInput input) : SV_TARGET {
     float emission = material.g;
     float specular = material.b;
     
-    float3 worldPos = position_depth.rgb;
+    // The fullscreen triangle uses D3D texture coordinates, with the origin at the top left.
+    float2 ndc = input.uv * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    float depth = g_depth.Load(int3(int2(input.position.xy), 0));
+    float4 world = mul(inv_view_proj, float4(ndc, depth, 1.0));
+    float3 worldPos = world.xyz / world.w;
     
     // View direction
     float3 V = normalize(camera_pos - worldPos);

@@ -3,9 +3,12 @@
 #include "engine/function/render/render_pass/render_pass.h"
 #include "engine/function/render/render_resource/shader.h"
 #include "engine/core/math/math.h"
+#include <array>
 #include <memory>
 #include <optional>
 #include <vector>
+
+class RenderSystem;
 
 namespace render {
 
@@ -16,10 +19,10 @@ struct DrawBatch;
  * @brief Output handles from G-Buffer pass for downstream passes
  */
 struct GBufferOutputHandles {
-    RDGTextureHandle albedo_ao;
-    RDGTextureHandle normal_roughness;
-    RDGTextureHandle material_emission;
-    RDGTextureHandle position_depth;
+    RDGTextureHandle albedo_ao{UINT32_MAX};
+    RDGTextureHandle normal_roughness{UINT32_MAX};
+    RDGTextureHandle material_emission{UINT32_MAX};
+    RDGTextureHandle depth{UINT32_MAX};
 };
 
 /**
@@ -29,14 +32,12 @@ struct GBufferOutputHandles {
  * - RT0: Albedo (RGB) + AO (A)
  * - RT1: Normal (RGB) + roughness (A) 
  * - RT2: Metallic (R) + emission (G) + specular (B) + _padding (A)
- * - RT3: World Position (RGB) + depth (A)
  */
 struct GBufferData {
     static constexpr uint32_t ALBEDO_AO_INDEX = 0;
     static constexpr uint32_t NORMAL_ROUGHNESS_INDEX = 1;
     static constexpr uint32_t MATERIAL_EMISSION_INDEX = 2;
-    static constexpr uint32_t POSITION_DEPTH_INDEX = 3;
-    static constexpr uint32_t COUNT = 4;
+    static constexpr uint32_t COUNT = 3;
 };
 
 /**
@@ -142,8 +143,11 @@ public:
     static RHIFormat get_albedo_ao_format() { return FORMAT_R8G8B8A8_UNORM; }
     static RHIFormat get_normal_roughness_format() { return FORMAT_R8G8B8A8_UNORM; }
     static RHIFormat get_material_emission_format() { return FORMAT_R8G8B8A8_UNORM; }
-    static RHIFormat get_position_depth_format() { return FORMAT_R32G32B32A32_SFLOAT; }
     static RHIFormat get_depth_format() { return FORMAT_D32_SFLOAT; }
+    static GBufferOutputHandles create_targets(RDGBuilder& builder, Extent2D extent, RDGTextureHandle depth);
+    static void bind_targets(RDGRenderPassBuilder& pass, const GBufferOutputHandles& targets, AttachmentLoadOp depth_load);
+    static std::array<RHITextureRef, 7> fallback_textures(RenderSystem& renderer);
+    static RHISamplerRef create_material_sampler();
 
 private:
     void create_shaders();
@@ -162,8 +166,6 @@ private:
 
     // Uniform buffers
     RHIBufferRef per_frame_buffer_;   // Slot b0: view, proj, camera
-    RHIBufferRef per_object_buffer_;  // Slot b1: model matrix
-    RHIBufferRef material_buffer_;    // Slot b2: material data
 
     // Sampler
     RHISamplerRef default_sampler_;   // Slot s0

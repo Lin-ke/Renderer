@@ -119,11 +119,11 @@ void RenderMeshManager::collect_draw_batches(std::vector<render::DrawBatch>& bat
 }
 
 void RenderMeshManager::collect_draw_batches(const Scene* scene, std::vector<render::DrawBatch>& batches,
-                                             const Mat4* view_projection) {
+                                                  const Mat4* view_projection, bool cluster_geometry) {
     batches.clear();
     if (!scene) return;
     for (auto* renderer : scene->get_components<MeshRendererComponent>()) {
-        renderer->collect_draw_batch(batches, view_projection);
+        renderer->collect_draw_batch(batches, view_projection, cluster_geometry);
     }
 }
 
@@ -160,12 +160,7 @@ void RenderMeshManager::build_rdg(RDGBuilder& builder, RDGTextureHandle color_ta
     if (!pbr_batches.empty() && g_buffer_pass_->is_ready() && deferred_lighting_pass_->is_ready()) {
         g_buffer_pass_->set_per_frame_data(camera.view, camera.projection, camera.position);
         const auto gbuffer = g_buffer_pass_->build(builder, depth_target, pbr_batches);
-        if (gbuffer) {
-            deferred_lighting_pass_->set_per_frame_data(camera.position, (camera.view * camera.projection).inverse());
-            deferred_lighting_pass_->set_main_light(lights.direction, lights.color, lights.intensity);
-            deferred_lighting_pass_->set_lights(lights.additional);
-            deferred_lighting_pass_->build(builder, color_target, *gbuffer);
-        }
+        if (gbuffer) build_deferred_lighting(builder, color_target, *gbuffer, camera, lights);
     }
 
     if (!npr_batches.empty() && npr_forward_pass_->is_ready()) {
@@ -173,4 +168,13 @@ void RenderMeshManager::build_rdg(RDGBuilder& builder, RDGTextureHandle color_ta
                                               lights.direction, lights.color, lights.intensity);
         npr_forward_pass_->build(builder, color_target, depth_target, npr_batches);
     }
+}
+
+void RenderMeshManager::build_deferred_lighting(RDGBuilder& builder, RDGTextureHandle color_target,
+    const render::GBufferOutputHandles& gbuffer, const RenderCamera& camera, const RenderLights& lights) {
+    if (!deferred_lighting_pass_ || !deferred_lighting_pass_->is_ready()) return;
+    deferred_lighting_pass_->set_per_frame_data(camera.position, (camera.view * camera.projection).inverse());
+    deferred_lighting_pass_->set_main_light(lights.direction, lights.color, lights.intensity);
+    deferred_lighting_pass_->set_lights(lights.additional);
+    deferred_lighting_pass_->build(builder, color_target, gbuffer);
 }

@@ -39,6 +39,33 @@ uint32_t DX12Backend::resource_table(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
     }
     return index;
 }
+
+std::optional<uint32_t> DX12Backend::register_indexed_srv(DX12TextureView& view) {
+    std::scoped_lock lock(submission_mutex_);
+    if (!directly_indexed_resources_ || !view.get_srv().ptr) return std::nullopt;
+    if (view.indexed_srv_ == UINT32_MAX) {
+        if (!free_indexed_srvs_.empty()) {
+            view.indexed_srv_ = free_indexed_srvs_.back();
+            free_indexed_srvs_.pop_back();
+        } else if (next_indexed_srv_ < GPU_INDEXED_SRV_END) {
+            view.indexed_srv_ = next_indexed_srv_++;
+        } else {
+            ERR(LogDX12Support, "Indexed SRV heap exhausted");
+            return std::nullopt;
+        }
+        device_->CopyDescriptorsSimple(1, gpu_srv_uav_heap_.get_cpu_handle(view.indexed_srv_),
+            view.get_srv(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+    // The SRV is used through an integer in the material buffer, so regular descriptor binding cannot retain it.
+    retain(view.shared_from_this());
+    return view.indexed_srv_;
+}
+
+void DX12Backend::free_indexed_srv(uint32_t index) {
+    if (index == UINT32_MAX) return;
+    std::scoped_lock lock(submission_mutex_);
+    free_indexed_srvs_.push_back(index);
+}
 void DX12Backend::create_default_descriptors() {
     auto allocate = [&]() { return cpu_srv_uav_allocator_.get_cpu_handle(cpu_srv_uav_allocator_.allocate()); };
     null_srv_2d_ = allocate(); null_srv_cube_ = allocate(); null_uav_2d_ = allocate();
@@ -125,6 +152,8 @@ void DX12CommandContext::imgui_render_draw_data(ImDrawData* draw_data) {
         }
         if (!explicit_barriers_) backend->prepare_imgui_resources(command);
         ImGui_ImplDX12_RenderDrawData(draw_data, command);
+        current_graphics_pipeline_ = nullptr;
+        invalidate_descriptor_tables();
     }
 }
 void DX12Backend::prepare_imgui_resources(ID3D12GraphicsCommandList* command_list) {

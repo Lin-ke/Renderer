@@ -98,14 +98,16 @@ void DX12ComputePipeline::destroy() { pso_.Reset(); }
 
 DX12CommandContext::DX12CommandContext(RHICommandPoolRef pool, std::shared_ptr<DX12Backend> backend) : RHICommandContext(pool), backend_(backend) {}
 DX12CommandContext::~DX12CommandContext() { destroy(); }
-bool DX12CommandContext::init() {
+bool DX12CommandContext::init(QueueType queue_type) {
     auto backend = backend_.lock();
     if (!backend || !backend->get_device()) return false;
-    if (FAILED(backend->get_device()->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&command_allocator_)))) {
+    const auto type = queue_type == QUEUE_TYPE_COMPUTE ?
+        D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT;
+    if (FAILED(backend->get_device()->CreateCommandAllocator(type, IID_PPV_ARGS(&command_allocator_)))) {
         ERR(LogDX12Commands, "Create command allocator failed");
         return false;
     }
-    if (FAILED(backend->get_device()->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, command_allocator_.Get(), nullptr, IID_PPV_ARGS(&command_list_)))) {
+    if (FAILED(backend->get_device()->CreateCommandList(0, type, command_allocator_.Get(), nullptr, IID_PPV_ARGS(&command_list_)))) {
         ERR(LogDX12Commands, "Create command list failed");
         return false;
     }
@@ -141,6 +143,9 @@ ID3D12GraphicsCommandList* DX12CommandContext::ensure_recording() {
     }
     ID3D12DescriptorHeap* heaps[] = {backend->get_gpu_srv_uav_heap().get_heap(), backend->get_gpu_sampler_heap().get_heap()};
     command_list_->SetDescriptorHeaps(2, heaps);
+    current_graphics_pipeline_ = nullptr;
+    current_compute_pipeline_ = nullptr;
+    invalidate_descriptor_tables();
     staging_bytes_ = 0;
     asset_upload_count_ = 0;
     is_recording_ = true;
@@ -152,6 +157,7 @@ bool DX12CommandContext::close_command_list() {
     is_recording_ = false;
     if (auto backend = backend_.lock()) backend->end_context(this);
     if (FAILED(command_list_->Close())) {
+        retained_bindings_.clear();
         ERR(LogDX12Commands, "Close command list failed");
         return false;
     }
@@ -162,10 +168,19 @@ void DX12CommandContext::begin_command() {
     ensure_recording();
     if (gpu_profiler_) static_cast<DX12GPUProfiler*>(gpu_profiler_)->set_command_list(command_list_.Get());
     current_graphics_pipeline_ = nullptr; current_compute_pipeline_ = nullptr; bound_sets_ = {}; vertex_streams_ = {};
+    invalidate_descriptor_tables();
 }
 void DX12CommandContext::end_command() {}
 void DX12CommandContext::execute(RHIFenceRef fence, RHISemaphoreRef, RHISemaphoreRef) {
     if (auto backend = backend_.lock()) {
+        if (command_list_->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+            const auto queue = backend->get_queue({QUEUE_TYPE_COMPUTE, 0});
+            const bool wait = !fence;
+            if (wait) fence = backend->create_fence(false);
+            const std::array contexts{std::static_pointer_cast<RHICommandContext>(shared_from_this())};
+            if (queue && fence && queue->submit(contexts, fence) && wait) fence->wait();
+            return;
+        }
         auto* context = this;
         backend->submit(std::span<DX12CommandContext* const>(&context, 1), !fence, fence);
     }
@@ -309,13 +324,30 @@ void DX12CommandContext::set_depth_bias(float constant, float slope, float clamp
     if (constant != 0 || slope != 0 || clamp != 0) WARN(LogDX12Commands, "Depth bias must be set in the DX12 pipeline rasterizer state");
 }
 void DX12CommandContext::set_line_width(float width) { if (width != 1) WARN(LogDX12Commands, "DX12 supports line width 1 only"); }
+void DX12CommandContext::invalidate_descriptor_tables() {
+    dirty_descriptor_sets_ = UINT32_MAX;
+    descriptor_tables_ = {};
+}
+
+void DX12CommandContext::retain_binding(DX12Backend& backend, RHIResourceRef resource) {
+    if (explicit_barriers_) retained_bindings_.push_back(std::move(resource));
+    else backend.retain(std::move(resource));
+}
+
 void DX12CommandContext::set_graphics_pipeline(RHIGraphicsPipelineRef pipeline) {
     auto backend = backend_.lock(); if (!backend || !pipeline) return;
     auto* command = ensure_recording(); if (!command) return;
-    backend->retain(pipeline);
+    if (explicit_barriers_ && current_graphics_pipeline_ == pipeline.get()) return;
+    const auto& root = pipeline->get_info().root_signature;
+    const bool keep_root = explicit_barriers_ && current_graphics_pipeline_ &&
+        current_graphics_pipeline_->get_info().root_signature == root;
+    retain_binding(*backend, pipeline);
     current_graphics_pipeline_ = static_cast<DX12GraphicsPipeline*>(pipeline.get()); current_compute_pipeline_ = nullptr;
     command->SetPipelineState(current_graphics_pipeline_->get_pso());
-    command->SetGraphicsRootSignature(static_cast<DX12RootSignature*>(pipeline->get_info().root_signature.get())->get_signature());
+    if (!keep_root) {
+        command->SetGraphicsRootSignature(static_cast<DX12RootSignature*>(root.get())->get_signature());
+        invalidate_descriptor_tables();
+    }
     command->IASetPrimitiveTopology(current_graphics_pipeline_->get_topology());
 }
 void DX12CommandContext::set_compute_pipeline(RHIComputePipelineRef pipeline) {
@@ -325,6 +357,7 @@ void DX12CommandContext::set_compute_pipeline(RHIComputePipelineRef pipeline) {
     current_compute_pipeline_ = static_cast<DX12ComputePipeline*>(pipeline.get()); current_graphics_pipeline_ = nullptr;
     command->SetPipelineState(current_compute_pipeline_->get_pso());
     command->SetComputeRootSignature(static_cast<DX12RootSignature*>(pipeline->get_info().root_signature.get())->get_signature());
+    invalidate_descriptor_tables();
 }
 void DX12CommandContext::set_ray_tracing_pipeline(RHIRayTracingPipelineRef) { ERR(LogDX12Commands, "DXR is unsupported"); }
 void DX12CommandContext::push_constants(void* data, uint16_t size, ShaderFrequency frequency) {
@@ -346,10 +379,12 @@ void DX12CommandContext::push_constants(void* data, uint16_t size, ShaderFrequen
 void DX12CommandContext::bind_descriptor_set(RHIDescriptorSetRef set, uint32_t index) {
     if (!set || index >= MAX_DESCRIPTOR_SETS || index != set->get_set()) { ERR(LogDX12Commands, "Invalid descriptor set index"); return; }
     bound_sets_[index] = explicit_barriers_ ? std::move(set) : set->snapshot();
-    if (auto backend = backend_.lock()) backend->retain(bound_sets_[index]);
+    dirty_descriptor_sets_ |= 1u << index;
+    if (auto backend = backend_.lock()) retain_binding(*backend, bound_sets_[index]);
 }
 bool DX12CommandContext::flush_bindings(bool compute) {
     ProfileProbe probe("DX12_FlushBindings");
+    if (explicit_barriers_ && !dirty_descriptor_sets_) return true;
     auto backend = backend_.lock(); if (!backend) return false;
     auto* command = ensure_recording(); if (!command) return false;
     auto root = compute ? current_compute_pipeline_->get_info().root_signature : current_graphics_pipeline_->get_info().root_signature;
@@ -357,6 +392,7 @@ bool DX12CommandContext::flush_bindings(bool compute) {
     const auto& entries = root->get_info().get_entries();
     for (uint32_t parameter = 0; parameter < entries.size(); ++parameter) {
         const auto& entry = entries[parameter];
+        if (explicit_barriers_ && !(dirty_descriptor_sets_ & (1u << entry.set))) continue;
         const auto& set = bound_sets_[entry.set];
         if (set && set->get_root_signature() != root && set->get_root_signature()->get_info().get_entries() != entries) { ERR(LogDX12Commands, "Descriptor layout does not match pipeline"); return false; }
         bool sampler = entry.type == RESOURCE_TYPE_SAMPLER;
@@ -381,10 +417,13 @@ bool DX12CommandContext::flush_bindings(bool compute) {
                 source = is_uav(entry.type) ? view->get_uav() : view->get_srv();
             } else source = is_uav(entry.type) ? backend->get_null_uav_2d() :
                 (entry.type == RESOURCE_TYPE_TEXTURE_CUBE ? backend->get_null_srv_cube() : backend->get_null_srv_2d());
+            auto& cached = descriptor_tables_[parameter];
+            if (explicit_barriers_ && cached.bound && cached.source == source.ptr) continue;
             const auto table = sampler ? backend->sampler_table(source) : backend->resource_table(source);
             if (table == UINT32_MAX) return false;
             if (compute) command->SetComputeRootDescriptorTable(parameter, heap.get_gpu_handle(table));
             else command->SetGraphicsRootDescriptorTable(parameter, heap.get_gpu_handle(table));
+            cached = {source.ptr, true};
             continue;
         }
         D3D12_CPU_DESCRIPTOR_HANDLE sampler_source = backend->get_default_sampler();
@@ -465,31 +504,41 @@ bool DX12CommandContext::flush_bindings(bool compute) {
         if (compute) command->SetComputeRootDescriptorTable(parameter, heap.get_gpu_handle(start));
         else command->SetGraphicsRootDescriptorTable(parameter, heap.get_gpu_handle(start));
     }
+    dirty_descriptor_sets_ = 0;
     return true;
 }
 bool DX12CommandContext::flush_graphics_bindings() {
     if (!flush_bindings(false)) return false;
     auto* command = ensure_recording(); if (!command) return false;
     const auto& strides = current_graphics_pipeline_->get_vertex_strides();
+    std::array<D3D12_VERTEX_BUFFER_VIEW, 8> views;
+    uint32_t first = 0;
+    uint32_t count = 0;
     for (uint32_t i = 0; i < vertex_streams_.size(); ++i) {
-        auto& binding = vertex_streams_[i]; if (!binding.active) continue;
+        const auto& binding = vertex_streams_[i];
+        if (!binding.active) {
+            if (count) command->IASetVertexBuffers(first, count, views.data());
+            count = 0;
+            continue;
+        }
+        if (!count) first = i;
         auto* buffer = binding.buffer;
         if (!explicit_barriers_) buffer->transition(command, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-        D3D12_VERTEX_BUFFER_VIEW view = {buffer->get_current_gpu_address() + binding.offset, UINT(buffer->get_info().size - binding.offset),
+        views[count++] = {buffer->get_current_gpu_address() + binding.offset, UINT(buffer->get_info().size - binding.offset),
             buffer->get_info().stride ? buffer->get_info().stride : (i < strides.size() ? strides[i] : 0)};
-        command->IASetVertexBuffers(i, 1, &view);
     }
+    if (count) command->IASetVertexBuffers(first, count, views.data());
     return true;
 }
 bool DX12CommandContext::flush_compute_bindings() { return flush_bindings(true); }
 void DX12CommandContext::bind_vertex_buffer(RHIBufferRef buffer, uint32_t stream, uint32_t offset) {
     auto backend = backend_.lock(); if (!backend || !buffer || stream >= vertex_streams_.size()) return;
-    backend->retain(buffer); vertex_streams_[stream] = {static_cast<DX12Buffer*>(buffer.get()), offset, true};
+    retain_binding(*backend, buffer); vertex_streams_[stream] = {static_cast<DX12Buffer*>(buffer.get()), offset, true};
 }
 void DX12CommandContext::bind_index_buffer(RHIBufferRef buffer, uint32_t offset) {
     auto backend = backend_.lock(); if (!backend || !buffer) return;
     auto* command = ensure_recording(); if (!command) return;
-    backend->retain(buffer); auto* native = static_cast<DX12Buffer*>(buffer.get());
+    retain_binding(*backend, buffer); auto* native = static_cast<DX12Buffer*>(buffer.get());
     if (!explicit_barriers_) native->transition(command, D3D12_RESOURCE_STATE_INDEX_BUFFER);
     D3D12_INDEX_BUFFER_VIEW view = {native->get_current_gpu_address() + offset, UINT(buffer->get_info().size - offset),
         buffer->get_info().stride == 2 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT};

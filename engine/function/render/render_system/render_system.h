@@ -16,6 +16,7 @@
 #include "engine/function/render/render_pass/deferred_lighting_pass.h"
 #include "engine/function/render/render_pass/bloom_pass.h"
 #include "engine/function/render/render_pass/gpu_driven_pass.h"
+#include "engine/function/render/render_pass/gpu_cluster_pass.h"
 // #include "engine/function/render/render_system/render_surface_cache_manager.h"
 #include <imgui.h>
 
@@ -61,6 +62,12 @@ struct RenderPacket {
     bool pbr = true;
     bool npr = true;
     bool gpu_driven = false;
+    bool gpu_driven_gbuffer = false;
+    bool gpu_hi_z = false;
+    bool gpu_clusters = false;
+    bool gpu_cluster_async = false;
+    bool gpu_cluster_shared_visibility = false;
+    render::GpuClusterRasterOptions cluster_raster_options;
     bool gpu_driven_debug_colors = true;
     bool wireframe = false;
     bool visualize_depth = false;
@@ -94,6 +101,7 @@ public:
         size_t visible_batches;
         uint64_t profile_operation_id = 0, profile_generation = 0, profile_queued_at = 0;
         std::shared_ptr<render::GpuSceneFrame> gpu_scene;
+        std::shared_ptr<render::GpuClusterFrame> cluster_scene;
     };
 
     struct FrameStats {
@@ -107,6 +115,12 @@ public:
     RenderPacket make_render_packet(Scene* scene, CameraComponent* camera, uint64_t frame_id);
     std::optional<CompiledFrame> build_frame(const RenderPacket& packet);
     bool execute_frame(CompiledFrame frame);
+    bool submit_async_frame(RDGBuilder& graph, uint32_t frame_slot);
+    void replay_command_batches(std::span<const RHICommandListRef> batches, std::span<const RHICommandContextRef> contexts);
+    bool supports_cluster_raster() const { return bool(gpu_cluster_pass_); }
+    bool supports_cluster_shared_visibility() const { return gpu_cluster_pass_ && gpu_cluster_pass_->supports_shared_visibility(); }
+    bool supports_cluster_native_hardware() const { return gpu_cluster_pass_ && gpu_cluster_pass_->supports_native_hardware(); }
+    bool supports_cluster_software_seed_depth() const { return gpu_cluster_pass_ && gpu_cluster_pass_->supports_software_seed_depth(); }
     bool tick(const RenderPacket& packet);
     FrameStats get_frame_stats() const;
     std::vector<FrameStats> take_profile_frame_stats();
@@ -212,6 +226,13 @@ public:
     bool enable_pbr_pass_ = true;
     bool enable_npr_pass_ = true;
     bool enable_gpu_driven_ = false;
+    bool enable_gpu_driven_gbuffer_ = false;
+    bool enable_gpu_hi_z_ = false;
+    bool enable_gpu_clusters_ = false;
+    bool enable_gpu_cluster_async_ = false;
+    bool enable_gpu_cluster_shared_visibility_ = false;
+    render::GpuClusterRasterOptions cluster_raster_options_;
+    bool supports_async_compute() const { return bool(compute_pool_); }
     bool gpu_driven_debug_colors_ = true;
     bool enable_skybox_pass_ = true;
     bool enable_depth_visualize_ = true;
@@ -229,6 +250,7 @@ private:
     RHIBackendRef backend_;
     RHISurfaceRef surface_;
     RHIQueueRef queue_;
+    RHICommandPoolRef compute_pool_;
     RHISwapchainRef swapchain_;
     RHITextureInfo back_buffer_info_ = {};
     uint32_t next_frame_slot_ = 0;
@@ -259,6 +281,8 @@ public:
 
     struct PerFrameCommonResource {
         std::array<RHICommandContextRef, MAX_RECORDING_BATCHES> commands;
+        std::vector<RHICommandContextRef> async_graphics_commands;
+        std::vector<RHICommandContextRef> async_compute_commands;
         RHISemaphoreRef start_semaphore;
         RHISemaphoreRef finish_semaphore;
         RHIFenceRef fence;
@@ -301,6 +325,7 @@ public:
     std::shared_ptr<render::EditorUIPass> editor_ui_pass_;
     std::shared_ptr<render::BloomPass> bloom_pass_;
     std::shared_ptr<render::GpuDrivenPass> gpu_driven_pass_;
+    std::shared_ptr<render::GpuClusterPass> gpu_cluster_pass_;
     
     // Depth buffer visualization
     RHITextureRef depth_visualize_texture_;

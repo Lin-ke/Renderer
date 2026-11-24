@@ -84,6 +84,10 @@ public:
     RDGTextureHandle(NodeID id) : RDGResourceHandle(id){};
 };
 
+struct RDGSampledViewHandle {
+    uint32_t index = UINT32_MAX;
+};
+
 /**
  * @brief Handle to a Buffer Resource Node in the RDG.
  */

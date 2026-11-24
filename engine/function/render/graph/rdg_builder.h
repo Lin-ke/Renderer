@@ -61,6 +61,12 @@ class RDGRayTracingPassBuilder;
 class RDGPresentPassBuilder;
 class RDGCopyPassBuilder;
 
+struct RDGQueueCommands {
+    RHICommandListRef graphics;
+    RHICommandListRef compute;
+    RHICommandListRef parallel_graphics;
+};
+
 struct RDGCompileInfo {
     std::vector<std::string> execution_order;
     std::vector<std::string> culled_passes;
@@ -128,7 +134,10 @@ public:
     bool execute(const RHICommandListRef& command);
     bool execute_compiled(RHICommandListRef command, uint32_t frame_slot);
     bool prepare_pipeline(uint32_t frame_slot, const std::function<RHICommandListRef(uint32_t)>& command_for_pass,
-        bool validate_access = true);
+        bool validate_access = true,
+        const std::function<RHICommandListRef(uint32_t, bool)>& command_for_barrier = {});
+    bool has_async_compute() const;
+    bool record_async_pipeline(uint32_t frame_slot, std::vector<RDGQueueCommands>& steps);
     bool set_texture_final_state(RDGTextureHandle texture, RHIResourceState state);
     bool bind_external_texture(RDGTextureHandle handle, const RHITextureRef& texture);
     bool bind_external_buffer(RDGBufferHandle handle, const RHIBufferRef& buffer);
@@ -300,6 +309,8 @@ public:
     RDGRenderPassBuilder& index_read(const RHIBufferRef& buffer);
     RDGRenderPassBuilder& sample(RDGTextureHandle texture, TextureSubresourceRange range = {});
     RDGRenderPassBuilder& sample(const RHITextureRef& texture);
+    RDGSampledViewHandle sample_view(RDGTextureHandle texture, TextureSubresourceRange range = {});
+    RDGSampledViewHandle sample_view(const RHITextureRef& texture, TextureSubresourceRange range = {});
     
     // --- Resource Binding ---
     // These methods declare dependencies. The graph will ensure barriers are inserted.
@@ -333,11 +344,14 @@ public:
     /**
      * @brief Sets the execution callback for this pass.
      */
-    RDGRenderPassBuilder& execute(const RDGPassExecuteFunc& execute);
+    RDGRenderPassBuilder& execute(RDGPassExecuteFunc execute);
 
     RDGRenderPassHandle finish() { return pass_->get_handle(); }
 
 private:
+    RDGRenderPassNode::SampledRead& declare_sample(RDGTextureNodeRef node, const RHITextureRef& texture,
+        TextureSubresourceRange range);
+    RDGSampledViewHandle request_sampled_view(RDGRenderPassNode::SampledRead& sample);
     RDGBuilder* builder_;
     RDGRenderPassNodeRef pass_;
 
@@ -354,6 +368,7 @@ public:
 
     RDGComputePassBuilder& never_cull(bool keep = true) { builder_->keep_pass(pass_->get_handle(), keep); return *this; }
     RDGComputePassBuilder& depends_on(RDGPassHandle dependency) { builder_->add_dependency(pass_->get_handle(), dependency); return *this; }
+    RDGComputePassBuilder& async_compute(bool enabled = true) { pass_->async_compute_ = enabled; return *this; }
 
     RDGComputePassBuilder& pass_index(uint32_t x = 0, uint32_t y = 0, uint32_t z = 0);
     RDGComputePassBuilder& root_signature(RHIRootSignatureRef root_signature);

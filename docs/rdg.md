@@ -8,9 +8,13 @@ CPU 命令列表由 Device 跨帧复用。录制时，命令对象从列表自�
 
 帧录制上下文不执行绑定或拷贝的隐式转换。Pass 必须声明它实际使用的纹理、顶点、索引、Storage 和间接 Buffer；绘制时动态选择的纹理可以用 `.sample()` 声明，不占用固定描述符槽。CPU 可见常量由描述符快照捕获，不是图内 GPU 写入。未声明的访问以及手工 barrier 会在提交前报错。图内 mip 生成需要逐 mip 声明，不能调用 Immediate mip 生成路径。
 
+动态材质用 `.sample_view(texture)` 声明采样依赖并取得当前 Pass 的 View 句柄。RDG 按物理纹理或尚未绑定的图内纹理句柄，以及归一化后的子资源范围，合并重复采样声明。Device 在进入 Pass 回调前通过 RHI 准备 View，回调通过 `context.sampled_view(handle)` 取得已准备的 View 并写入 DescriptorSet。DescriptorSet 快照持有命令所需的 View，多个 draw 可以绑定同一个 View。已有描述符的调用方可继续使用 `.sample()` 只声明依赖。
+
 资产上传由 Device 先提交，纹理以可读状态交给帧图，上传 staging 由提交 fence 保活。不需要为首次采样等待 GPU 完成；上传与采样由同一 GPU queue 排序。`import()` 本身不做同步，声明的初始状态必须和交接状态一致。用 `set_texture_final_state()` 明确约定图末交接，例如 BackBuffer 返回 `PRESENT`。
 
 `game` 和 `sun_temple` 默认走这条路径。`EngineContext::render_frame()` 入队后返回，满队列提供背压。Device 异步提交帧，复用帧资源前等待对应 GPU fence。`EngineContext::wait_for_render()`、截图和退出等待 CPU 队列与 GPU 都完成，并收集末尾 GPU 查询。单线程模式使用同样的快照、构图和执行入口；直接调用 `RenderSystem::tick()` 或 `execute_frame()` 后需要 GPU 结果时，也须显式等待或调用截图入口。
+
+Compute Pass 可用 `.async_compute()` 请求原生计算队列。Device 将该 Pass 录入 Compute Command List，在 Graphics 提交前置 barrier 后用 GPU fence 放行。若拓扑顺序的下一条 Render Pass 与它没有依赖且资源访问兼容，两条列表可在各自队列同时执行。其余工作在 graphics 队列等待汇合后继续。帧 fence 覆盖两条队列；descriptor、allocator 和资源随帧 fence 一起回收。只有 graphics queue 的环境沿用单队列录制。
 
 ## Bloom 构图示例
 
@@ -34,6 +38,7 @@ if (!graph.compile()) return false;
 - 根据 Shader 读写、颜色/深度附件、copy 和 present 声明建立数据依赖。
 - 对重叠范围保留 RAW、WAR、WAW 约束。纹理按 mip/layer/aspect 范围，Buffer 按字节范围分析。
 - 同一 RHI 对象导入为多个名称时，共享依赖分析，避免别名漏掉读写冲突。
+- 编译时将同一 Pass 内指向同一个原生 Buffer 的重复状态需求合并到 barrier 计划。逻辑 Buffer 和字节范围继续用于依赖分析和绑定校验，UAV 同状态同步点会保留。
 - 使用稳定 Kahn 拓扑排序：可执行的 Pass 中优先选择最早创建的 Pass。
 - 屏障和资源最后使用点按编译后的执行序号计算，忽略剔除的 Pass。
 

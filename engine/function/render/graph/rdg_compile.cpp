@@ -126,6 +126,8 @@ bool RDGBuilder::compile() {
 
     for (size_t i = 0; i < count; ++i) {
         auto* pass = passes_[i];
+        for (auto& barriers : pass->buffer_barriers_) barriers.clear();
+        std::array<std::unordered_map<NodeID, RHIResourceState>, 2> buffer_barrier_states;
         roots[i] = pass->has_side_effects_ || pass->node_type() == RDG_PASS_NODE_TYPE_PRESENT;
         for (auto* dependency : pass->dependencies_) {
             auto found = indices.find(dependency);
@@ -176,7 +178,8 @@ bool RDGBuilder::compile() {
         });
         pass->for_each_buffer([&](RDGBufferEdgeRef edge, RDGBufferNodeRef buffer) {
             auto& uses = register_resource(buffer, physical_buffer(buffer->buffer_));
-            buffer_usages_[resource_key(buffer)].push_back({pass, edge});
+            const auto key = resource_key(buffer);
+            buffer_usages_[key].push_back({pass, edge});
             const auto& info = buffer->get_info();
             if (edge->offset >= info.size || (edge->size && edge->size > info.size - edge->offset)) {
                 compile_info_.error = "Invalid buffer range in pass " + pass->name(); return;
@@ -187,6 +190,22 @@ bool RDGBuilder::compile() {
             uses.accesses.push_back({i, read, write, !write, offset + edge->offset,
                 offset + (edge->size ? uint64_t(edge->offset) + edge->size : info.size)});
             if (uses.imported && write) roots[i] = true;
+
+            if (info.memory_usage == MEMORY_USAGE_GPU_ONLY) {
+                const bool after = edge->is_output() && !edge->as_buffer_write;
+                const auto state = edge->as_shader_read && edge->type == RESOURCE_TYPE_UNIFORM_BUFFER ?
+                    RESOURCE_STATE_VERTEX_BUFFER : edge->state;
+                auto& states = buffer_barrier_states[after];
+                if (!buffer->buffer_) {
+                    states.clear();
+                    pass->buffer_barriers_[after].emplace_back(edge, buffer);
+                    return;
+                }
+                auto [iter, inserted] = states.try_emplace(key, state);
+                if (inserted || iter->second != state || state == RESOURCE_STATE_UNORDERED_ACCESS)
+                    pass->buffer_barriers_[after].emplace_back(edge, buffer);
+                iter->second = state;
+            }
         });
         if (!compile_info_.error.empty()) return fail(compile_info_.error);
     }
@@ -272,7 +291,8 @@ bool RDGBuilder::compile() {
         if (!indegree[i]) ready.push(i);
     }
     compiled_dependencies_.clear();
-    if (ProfileSession::instance().generation()) {
+    if (ProfileSession::instance().generation() ||
+        std::ranges::any_of(passes_, [](const auto* pass) { return pass->uses_async_compute(); })) {
         for (size_t i = 0; i < count; ++i) if (live[i]) {
             for (auto dependency : ordering_dependencies[i]) if (live[dependency])
                 compiled_dependencies_[passes_[i]->ID()].push_back(passes_[dependency]->ID());

@@ -4,6 +4,7 @@
 #include "engine/core/os/thread_pool.h"
 #include "engine/core/utils/path_utils.h"
 #include "engine/function/render/render_resource/texture.h"
+#include "engine/function/render/render_resource/mesh.h"
 #include "engine/main/engine_context.h"
 #include "engine/core/utils/profiler.h"
 #include "engine/core/utils/profile_probe.h"
@@ -376,6 +377,7 @@ bool AssetManager::cook_game_pack(const std::string& root_path, const fs::path& 
         const auto start = output.tellp();
         if (!json && file.asset->get_asset_type() == AssetType::Mesh) {
             try {
+                if (auto mesh = std::dynamic_pointer_cast<Mesh>(file.asset)) mesh->prepare_cluster_geometry();
                 cereal::BinaryOutputArchive archive(output);
                 file.serialize(archive);
             } catch (const std::exception& error) {

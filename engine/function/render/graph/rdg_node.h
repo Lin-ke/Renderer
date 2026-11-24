@@ -9,8 +9,11 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <string>
+#include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 class RDGBuilder;
@@ -44,6 +47,12 @@ struct RDGPassContext {
     uint32_t frame_slot = 0;
 
     uint32_t pass_index[3] = {0, 0, 0};
+    std::span<const RHITextureViewRef> sampled_views{};
+
+    RHITextureViewRef sampled_view(RDGSampledViewHandle handle) const {
+        if (handle.index >= sampled_views.size()) return {};
+        return sampled_views[handle.index];
+    }
 };
 
 using RDGPassExecuteFunc = std::function<void(RDGPassContext)>;
@@ -151,6 +160,7 @@ public:
     inline bool before(RDGPassNode* other) { return execution_index_ < other->execution_index_; }
     inline bool after(RDGPassNode* other) { return execution_index_ > other->execution_index_; }
     bool is_culled() const { return is_culled_; }
+    bool uses_async_compute() const { return async_compute_; }
     uint32_t execution_index() const { return execution_index_; }
 
     void for_each_texture(const std::function<void(RDGTextureEdgeRef, RDGTextureNodeRef)>& func);
@@ -159,11 +169,21 @@ public:
     RDGPassNodeType node_type() { return node_type_; }
 
 protected:
+    void refresh_resource_edges();
+    using TextureAccess = std::pair<RDGTextureEdgeRef, RDGTextureNodeRef>;
+    using BufferAccess = std::pair<RDGBufferEdgeRef, RDGBufferNodeRef>;
+    std::vector<TextureAccess> texture_edges_;
+    std::vector<BufferAccess> buffer_edges_;
+    std::array<size_t, 2> cached_edge_counts_{};
+    std::array<std::vector<BufferAccess>, 2> buffer_barriers_;
+
     RDGPassNodeType node_type_;
     bool is_culled_ = false;
     bool has_side_effects_ = false;
+    bool async_compute_ = false;
     uint32_t execution_index_ = UINT32_MAX;
     std::vector<RDGPassNode*> dependencies_;
+    friend class RDGComputePassBuilder;
 
     RHIRootSignatureRef root_signature_;
     std::array<RHIDescriptorSetRef, MAX_DESCRIPTOR_SETS> descriptor_sets_;
@@ -186,6 +206,13 @@ public:
     RDGRenderPassHandle get_handle() { return RDGRenderPassHandle(ID()); }
 
 private:
+    struct SampledRead {
+        RDGTextureEdgeRef edge;
+        RDGSampledViewHandle view;
+    };
+    using SampledTexture = std::variant<const RHITexture*, RDGTextureNodeRef>;
+    std::unordered_multimap<SampledTexture, SampledRead> sampled_reads_;
+    std::vector<RDGTextureEdgeRef> sampled_views_;
     uint32_t pass_index_[3] = {0, 0, 0};
     RDGPassExecuteFunc execute_;
 

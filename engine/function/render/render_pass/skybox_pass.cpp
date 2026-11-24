@@ -367,14 +367,15 @@ void SkyboxPass::build(RDGBuilder& builder, RDGTextureHandle color_target,
         model.m[2][2] = skybox.scale;
 
         // Create render pass
-        builder.create_render_pass("SkyboxPass")
+        auto pass = builder.create_render_pass("SkyboxPass")
         .root_signature(root_signature_)
         .descriptor_set(0, descriptor_set_)
-            .vertex_read(vertex_buffer).index_read(index_buffer).sample(skybox.texture)
+            .vertex_read(vertex_buffer).index_read(index_buffer)
             .color(0, color_target, ATTACHMENT_LOAD_OP_LOAD, ATTACHMENT_STORE_OP_STORE)
             .depth_stencil(depth_target, ATTACHMENT_LOAD_OP_LOAD, ATTACHMENT_STORE_OP_DONT_CARE, 
-                          1.0f, 0, {}, true)  // Read-only depth
-            .execute([this, frame_data, model, skybox,
+                          1.0f, 0, {}, true);  // Read-only depth
+        const auto cube_view = pass.sample_view(skybox.texture);
+        pass.execute([this, frame_data, model, skybox, cube_view,
                      vertex_buffer, index_buffer, index_count](RDGPassContext context) {
                 RHICommandListRef cmd = context.command;
                 if (!cmd) {
@@ -423,7 +424,9 @@ void SkyboxPass::build(RDGBuilder& builder, RDGTextureHandle color_target,
                   
                 
                 // Bind cube texture and sampler
-                descriptor_set_->write_texture(0, skybox.texture);
+                descriptor_set_->update_descriptor({
+                    .binding = 0, .resource_type = RESOURCE_TYPE_TEXTURE, .texture_view = context.sampled_view(cube_view)
+                });
                 descriptor_set_->write_sampler(0, cube_sampler_);
                 
                 // Bind vertex and index buffers

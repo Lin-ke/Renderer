@@ -102,6 +102,7 @@ public:
 
     void wait_idle() override final;
     bool submit(std::span<const RHICommandContextRef> contexts, RHIFenceRef fence) override final;
+    bool submit_async(std::span<const RHIAsyncComputeSubmission> steps, RHIFenceRef fence) override final;
     void* raw_handle() override final { return queue_; }
 
 private:
@@ -135,6 +136,7 @@ private:
     ComPtr<IDXGISwapChain3> swap_chain_;
     std::vector<RHITextureRef> back_buffers_;
     std::atomic<uint32_t> current_index_ = 0;
+    UINT present_flags_ = 0;
     std::weak_ptr<DX12Backend> backend_;
 };
 
@@ -252,6 +254,9 @@ public:
     DX12Texture* get_dx12_texture() const { return static_cast<DX12Texture*>(info_.texture.get()); }
 
 private:
+    friend class DX12Backend;
+    std::optional<uint32_t> register_indexed_srv() override;
+    uint32_t indexed_srv_ = UINT32_MAX;
     D3D12_GPU_DESCRIPTOR_HANDLE imgui_gpu_handle_ = {0};
     uint32_t imgui_srv_index_ = UINT32_MAX;
 
@@ -399,7 +404,7 @@ public:
     DX12CommandContext(RHICommandPoolRef pool, std::shared_ptr<DX12Backend> backend);
     ~DX12CommandContext() override;
 
-    bool init();
+    bool init(QueueType queue_type = QUEUE_TYPE_GRAPHICS);
     void destroy() override final;
     void* raw_handle() override final { return command_list_.Get(); }
 
@@ -480,6 +485,8 @@ private:
     bool upload_texture(std::span<const uint8_t> data, const RHITextureRef& dst, TextureSubresourceLayers layers);
     bool flush_graphics_bindings();
     bool flush_compute_bindings();
+    void invalidate_descriptor_tables();
+    void retain_binding(DX12Backend& backend, RHIResourceRef resource);
 
     std::weak_ptr<DX12Backend> backend_;
     ComPtr<ID3D12CommandAllocator> command_allocator_;
@@ -498,6 +505,13 @@ private:
     bool current_depth_read_only_ = false;
 
     std::array<RHIDescriptorSetRef, MAX_DESCRIPTOR_SETS> bound_sets_ = {};
+    uint32_t dirty_descriptor_sets_ = UINT32_MAX;
+    struct DescriptorTable {
+        SIZE_T source = 0;
+        bool bound = false;
+    };
+    std::array<DescriptorTable, 64> descriptor_tables_{};
+    std::vector<RHIResourceRef> retained_bindings_;
     bool flush_bindings(bool compute);
     struct VertexStreamBinding {
         DX12Buffer* buffer = nullptr;
@@ -580,6 +594,8 @@ public:
     RHICommandContextImmediateRef get_immediate_command() override final;
 
     std::vector<uint8_t> compile_shader(const char* source, const char* entry, const char* profile) override final;
+    bool supports_direct_resource_indexing() const override { return directly_indexed_resources_; }
+    bool supports_int64_buffer_atomics() const override { return int64_buffer_atomics_; }
 
     GPUProfilerRef create_gpu_profiler() override final;
 
@@ -594,7 +610,9 @@ public:
     DX12CommandContext* peek_immediate_context() const;
     void submit_and_wait(DX12CommandContext* context = nullptr);
     void submit(DX12CommandContext* context, bool wait = false);
-    bool submit(std::span<DX12CommandContext* const> contexts, bool wait, RHIFenceRef fence = nullptr, bool include_immediate = true);
+    bool submit(std::span<DX12CommandContext* const> contexts, bool wait, RHIFenceRef fence = nullptr, bool include_immediate = true,
+        std::span<const RHIAsyncComputeSubmission> steps = {});
+    ID3D12CommandQueue* get_compute_queue() const { return compute_queue_.Get(); }
     void prepare_submission();
     void wait_for_fence(uint64_t value);
     bool is_fence_complete(uint64_t value) const { return internal_fence_->GetCompletedValue() >= value; }
@@ -622,6 +640,7 @@ public:
     void set_active_swapchain(DX12Swapchain* swapchain) { active_swapchain_ = swapchain; }
 
     static constexpr uint32_t GPU_SRV_UAV_RESERVED_COUNT = 8192;
+    static constexpr uint32_t GPU_INDEXED_SRV_END = GPU_SRV_UAV_RESERVED_COUNT + 32768;
     void retain(RHIResourceRef resource) { std::scoped_lock lock(submission_mutex_); prepare_submission(); submissions_[submission_slot_].resources.push_back(std::move(resource)); }
     void retain_upload(DX12Allocation resource) { std::scoped_lock lock(submission_mutex_); prepare_submission(); submissions_[submission_slot_].uploads.push_back(std::move(resource)); }
 
@@ -646,6 +665,8 @@ public:
     void free_imgui_srv_index(uint32_t index);
     uint32_t sampler_table(D3D12_CPU_DESCRIPTOR_HANDLE handle);
     uint32_t resource_table(D3D12_CPU_DESCRIPTOR_HANDLE handle);
+    std::optional<uint32_t> register_indexed_srv(DX12TextureView& view);
+    void free_indexed_srv(uint32_t index);
     ID3D12CommandSignature* indirect_signature(D3D12_INDIRECT_ARGUMENT_TYPE type, uint32_t stride);
 
 private:
@@ -682,6 +703,9 @@ private:
     ComPtr<ID3D12InfoQueue> info_queue_;
     ComPtr<ID3D12CommandQueue> command_queue_;
     ComPtr<ID3D12Fence> internal_fence_;
+    ComPtr<ID3D12CommandQueue> compute_queue_;
+    ComPtr<ID3D12Fence> graphics_to_compute_, compute_to_graphics_;
+    uint64_t queue_sync_value_ = 0;
     HANDLE internal_fence_event_ = nullptr;
     uint64_t internal_fence_value_ = 0;
 
@@ -691,6 +715,10 @@ private:
     DX12DescriptorAllocator cpu_sampler_allocator_;
     DX12DescriptorAllocator gpu_srv_uav_heap_;
     DX12DescriptorAllocator gpu_sampler_heap_;
+    bool directly_indexed_resources_ = false;
+    bool int64_buffer_atomics_ = false;
+    uint32_t next_indexed_srv_ = GPU_SRV_UAV_RESERVED_COUNT;
+    std::vector<uint32_t> free_indexed_srvs_;
     uint32_t imgui_next_srv_index_ = 1;
     std::mutex imgui_srv_mutex_;
 

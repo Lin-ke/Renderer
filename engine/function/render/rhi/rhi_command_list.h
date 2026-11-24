@@ -316,7 +316,7 @@ struct RHICommandSetRayTracingPipeline : public RHICommand {
 };
 
 struct RHICommandPushConstants : public RHICommand {
-    uint8_t data[256] = {0};
+    uint8_t data[256];
     uint16_t size;
     ShaderFrequency frequency;
     RHICommandPushConstants(void* d, uint16_t s, ShaderFrequency f) : size(s), frequency(f) {

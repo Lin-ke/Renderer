@@ -3,11 +3,13 @@
 #include "engine/core/reflect/math_reflect.h"
 #include "engine/function/render/data/render_structs.h"
 #include "engine/function/render/render_resource/buffer.h"
+#include "engine/function/render/render_resource/mesh_clusters.h"
 #include "engine/function/asset/asset.h"
 #include "engine/function/asset/asset_macros.h"
 #include <cereal/access.hpp>
 #include <cereal/types/memory.hpp>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -71,6 +73,7 @@ public:
     // Bounding volumes
     inline const BoundingBox& get_bounding_box() const { return bounding_box_; }
     inline const BoundingSphere& get_bounding_sphere() const { return bounding_sphere_; }
+    std::shared_ptr<const render::MeshClusterGeometry> prepare_cluster_geometry();
 
     // Statistics
     inline uint32_t get_vertex_count() const { return static_cast<uint32_t>(position_.size()); }
@@ -120,9 +123,11 @@ public:
 
     template<class Archive>
     void serialize(Archive& ar) {
+        std::scoped_lock lock(cluster_mutex_);
+        if constexpr (Archive::is_loading::value) cluster_geometry_.reset();
         ar(cereal::base_class<Asset>(this));
         ar(cereal::make_nvp("name", name_));
-        serialize_vertices(ar);
+        const bool clustered = serialize_vertices(ar);
         // Mesh archives use the original index order. Convert at the archive
         // boundary so existing assets and counter-clockwise draws both work.
         if constexpr (Archive::is_loading::value) {
@@ -136,6 +141,18 @@ public:
         ar(cereal::make_nvp("bones", bones_));
         ar(cereal::make_nvp("bounding_box", bounding_box_));
         ar(cereal::make_nvp("bounding_sphere", bounding_sphere_));
+        if constexpr (std::is_same_v<Archive, cereal::BinaryInputArchive> ||
+            std::is_same_v<Archive, cereal::BinaryOutputArchive>) {
+            if (clustered) {
+                if constexpr (Archive::is_loading::value) {
+                    cluster_geometry_ = std::make_shared<render::MeshClusterGeometry>();
+                    cluster_geometry_->positions = position_;
+                }
+                serialize_vertex_array(ar, cluster_geometry_->clusters);
+                serialize_vertex_array(ar, cluster_geometry_->vertex_indices);
+                serialize_vertex_array(ar, cluster_geometry_->packed_triangles);
+            }
+        }
     }
 
 private:
@@ -149,18 +166,19 @@ private:
     }
 
     template<class Archive>
-    void serialize_vertices(Archive& ar) {
+    bool serialize_vertices(Archive& ar) {
         if constexpr (std::is_same_v<Archive, cereal::BinaryInputArchive> ||
             std::is_same_v<Archive, cereal::BinaryOutputArchive>) {
             constexpr cereal::size_type raw_vertex_arrays = UINT64_MAX;
-            auto marker = raw_vertex_arrays;
+            constexpr cereal::size_type raw_vertices_with_clusters = UINT64_MAX - 1;
+            auto marker = cluster_geometry_ ? raw_vertices_with_clusters : raw_vertex_arrays;
             ar(marker);
             if constexpr (Archive::is_loading::value) {
-                if (marker != raw_vertex_arrays) {
+                if (marker != raw_vertex_arrays && marker != raw_vertices_with_clusters) {
                     // Legacy binary meshes put the position count here, followed by compact text vectors.
                     Utils::load_compact_vector_elements(ar, position_, 3, marker);
                     ar(normal_, tangent_, tex_coord_, color_, bone_index_, bone_weight_);
-                    return;
+                    return false;
                 }
             }
             static_assert(sizeof(Vec2) == 2 * sizeof(float) && sizeof(Vec3) == 3 * sizeof(float) &&
@@ -172,6 +190,7 @@ private:
             serialize_vertex_array(ar, color_);
             serialize_vertex_array(ar, bone_index_);
             serialize_vertex_array(ar, bone_weight_);
+            return marker == raw_vertices_with_clusters;
         } else {
             ar(cereal::make_nvp("position", position_));
             ar(cereal::make_nvp("normal", normal_));
@@ -180,6 +199,7 @@ private:
             ar(cereal::make_nvp("color", color_));
             ar(cereal::make_nvp("bone_index", bone_index_));
             ar(cereal::make_nvp("bone_weight", bone_weight_));
+            return false;
         }
     }
 
@@ -194,6 +214,8 @@ private:
     std::vector<Vec4> bone_weight_;
     std::vector<uint32_t> index_;
     std::vector<BoneInfo> bones_;
+    std::mutex cluster_mutex_;
+    std::shared_ptr<render::MeshClusterGeometry> cluster_geometry_;
 
     // Bounding volumes
     BoundingBox bounding_box_;

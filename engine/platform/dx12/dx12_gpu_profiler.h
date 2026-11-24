@@ -28,6 +28,8 @@ private:
     struct ScopeInfo {
         std::string name;
         uint32_t pass_id = UINT32_MAX;
+        uint32_t statistics_index = UINT32_MAX;
+        bool compute = false;
     };
 
     struct FrameQueries {
@@ -38,6 +40,7 @@ private:
         uint64_t frame_id = UINT64_MAX;
         std::vector<ScopeInfo> scopes;
         uint32_t scope_count = 0;
+        uint32_t statistics_count = 0;
         bool active = false;
         bool resolved = false;
         bool statistics_active = false;

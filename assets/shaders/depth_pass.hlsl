@@ -13,7 +13,6 @@ cbuffer PerFrame : register(b0) {
 
 cbuffer PerObject : register(b1) {
     float4x4 model;
-    float4x4 inv_model;
 };
 
 struct VSInput {

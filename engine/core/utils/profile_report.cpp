@@ -451,6 +451,7 @@ function render_gpu() {
   const start = Number(by_id('gpu_from').value), end = Number(by_id('gpu_to').value);
   if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return;
   const { context: c, width } = canvas('gpu_canvas', Math.max(60, passes.length * 24 + 30));
+  const has_compute = passes.some(p => p.queue === 'compute');
   const scale = (width - 166) / (end - start);
   gpu_hits = [];
   c.fillStyle = '#a4b3c9';
@@ -458,7 +459,9 @@ function render_gpu() {
   c.fillText(ms(end), width - 95, 10);
   passes.forEach((p, i) => {
     c.fillStyle = '#a4b3c9';
-    c.fillText(p.name.slice(0, 22), 8, 34 + i * 24);
+    const label = has_compute ? (p.queue === 'compute' ? 'C  ' : 'G  ') + p.name.slice(0, 19) : p.name.slice(0, 22);
+    c.fillText(label, 8, 34 + i * 24);
+    if (p.offset_valid === false) return;
     const a = Math.max(start, p.offset_ms), b = Math.min(end, p.offset_ms + p.time_ms);
     if (b < a || p.offset_ms >= end) return;
     const x = 150 + (a - start) * scale, y = 21 + i * 24, w = Math.max(1, (b - a) * scale);
@@ -484,6 +487,7 @@ function render_gpu() {
     'gpu_table',
     [
       'Pass',
+      'Queue',
       'ID',
       'Offset',
       'GPU time',
@@ -496,8 +500,9 @@ function render_gpu() {
       const s = p.pipeline_statistics;
       return [
         p.name,
+        p.queue || 'graphics',
         p.pass_id,
-        ms(p.offset_ms),
+        p.offset_valid === false ? absent : ms(p.offset_ms),
         ms(p.time_ms),
         ...[
           s?.input_vertices,

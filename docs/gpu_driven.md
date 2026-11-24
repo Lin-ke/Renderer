@@ -4,6 +4,56 @@
 
 目标：Device 通过 RHI 提交少量按 Pipeline/绑定状态分组的间接调用，由 GPU 决定可见对象、实例列表和绘制参数。正常帧不回读可见数来决定 CPU 绘制循环。RenderPacket 继续保留为不可变场景快照，Render 构建 RDG，Device 持有和更新 GPU Scene。
 
+## GPU Driven PBR GBuffer
+
+Renderer Debug 的 **GPU Driven (PBR GBuffer)** 和 Sun Temple 的 `--gpu-driven-gbuffer` 启用实验路径。DX12 设备需要 SM 6.6 及 Resource Binding Tier 3。Shader 构建任务用 Windows SDK 的 DXC 预编译此变体，并在输出目录放置 DXIL 反射需要的 `dxcompiler.dll`。
+
+GPU Scene 为每个实例记录几何页范围、变换和材质索引。视锥剔除生成间接参数和每组 CountBuffer。DepthPrePass 绘制允许参与预处理的组，GBuffer 消费全部可见组，并在像素着色器中处理 Alpha Mask。两遍共用视锥结果，按几何页组合和光栅状态分组。Deferred Lighting 和 Bloom 继续消费原有输出。
+
+Device 为材质 View 分配现有 shader-visible heap 内的持久 SRV 槽位，材质表存储绝对索引供 `ResourceDescriptorHeap` 读取。`DescriptorSet::index_texture()` 在 Device 准备帧时注册本次提交的引用，DX12 保留 View 及其纹理到 GPU 完成。RDG 仍声明采样资源和各缓冲访问。混合 NPR、线框或不满足几何要求的场景回退到常规路径。
+
+在 GPU Driven PBR GBuffer 和 DepthPrePass 启用时，可以用 **Hi-Z occlusion culling** 或 Sun Temple 的 `--hiz` 启用当帧遮挡剔除。DepthPrePass 使用视锥剔除的命令，RDG 根据深度读写依赖生成 R32_FLOAT 最大深度金字塔，再为 GBuffer 生成第二份间接列表。投影矩形扩大一像素并读取所覆盖的所有 Hi-Z 格子，近裁面相交、深度相等或接近时保留实例。常规帧的间接参数和计数全部在 GPU 上消费。
+
+```powershell
+xmake run sun_temple game/assets/sun_temple/source --gpu-driven-gbuffer --bloom --frames 120 --profile-output build/test-results/gpu-driven-gbuffer/sun-temple.json
+xmake run sun_temple game/assets/sun_temple/source --hiz --bloom --frames 120 --profile-output build/test-results/gpu-hiz/sun-temple.json
+xmake run utest "[gpu_driven]"
+```
+
+## Cluster 混合光栅与 Visibility Buffer
+
+Sun Temple 的 `--clusters` 或 Renderer Debug 的 **Hybrid raster (cluster colors)** 启用颜色验证路径。组合 `--hiz` 启用跨帧两阶段 Cluster 遮挡剔除。该路径需要 Compute 和 Pixel Shader 支持 Shader Model 6.6 的 64 位 Buffer 原子操作。
+
+资产包 cooker 使用 meshoptimizer 为静态二进制 Mesh 烘焙 Cluster，保存共享顶点映射、局部三角形和包围盒。每个 Cluster 最多 64 个局部顶点和 124 个三角形。旧资产包和松散资产首次进入此路径时生成并缓存派生数据。Device 将场景中各个 Mesh 的 Cluster 几何一次性全量上传，渲染实例共享几何并按帧上传变换。
+
+GPU 先做 Cluster 视锥筛选并分流三角形。Compute 光栅化屏幕包围盒两轴均小于 32 像素且位于深度裁剪范围内的三角形。越过阈值或需要深度裁剪的三角形进入硬件列表，由 GPU 间接绘制。两条路径默认在 Graphics Queue 上执行。Sun Temple 传入 `--clusters --async-compute` 时，软光栅在支持的 DX12 设备上改用 Compute Queue。两条路径分别用 64 位原子深度比较更新各自的 Visibility Buffer。Hi-Z 深度解包和颜色 Resolve 等待两路完成后合并像素，深度相同时按三角形 ID 决定胜者。
+
+硬件路径共用一张 D32 深度纹理，提前挡住更远的片元，再执行 Visibility Buffer 原子写入。深度相等的片元继续参与三角形 ID 比较。
+
+Main 使用上一帧的完整 Hi-Z 和上一帧的物体及相机变换测试遮挡。没有有效历史的 Cluster 通过当帧视锥测试后直接进入 Main。Post 用 Main 两路光栅合成的当帧深度建 Hi-Z，仅复查上一帧判为遮挡的 Cluster。最终 Resolve 合并两遍结果，完整深度生成下一帧的 Hi-Z。Device 在帧提交成功后交换两张历史纹理，读写由 Graphics Queue 排序。首帧、分辨率变化和历史帧不连续时，当帧按无历史处理。调试路径双面光栅化。
+
+独立 UAV 的硬光栅按 Cluster 最近深度分桶，由近到远绘制，同一深度桶内按投影覆盖面积从大到小分桶。GPU 把各桶拼接为连续的三角形列表，通过一次间接 Draw 提交。用 `--unsorted-hardware` 可对比原有追加列表。用 `--legacy-seed --unsorted-hardware --direct-software-raster` 可对比原有按面积挑 Seed 的当帧 Hi-Z。
+
+分流后，GPU 将软光栅 mask 非空的 Cluster 压紧为列表，并生成 `DispatchIndirect` 参数。软光栅为列表中的每个 Cluster 发一个 64 线程组，空列表发零个组。用 `--direct-software-raster` 可恢复按全部候选发组的方式做 A/B。
+
+```powershell
+xmake run utest "[gpu_clusters]"
+xmake run sun_temple game/assets/sun_temple/source --clusters --hiz
+xmake run sun_temple game/assets/sun_temple/source --clusters --hiz --async-compute
+xmake run sun_temple game/assets/sun_temple/source --hiz --shared-visibility
+xmake run sun_temple game/assets/sun_temple/source --hiz --native-hardware --software-seed-depth --benchmark
+```
+
+功能测试回读开关 Hi-Z 的图像、GPU 剔除结果和排序后的三角形列表，验证平移相机后遮挡物后方的 Cluster 当帧出现。两张截图位于 `build/test-results/gpu-cluster`。
+
+`--shared-visibility` 在同一条 Graphics Queue 上测试 Nanite 式的共享 Visibility Buffer。硬光栅只绑定 UAV，两路通过 64 位原子操作选出最近的像素结果。DX12 要求同一资源只有一个写入队列，启用 `--async-compute` 时使用各自的 Visibility Buffer。
+
+`--native-hardware` 用硬件深度测试和 `R32_UINT` 附件写三角形 ID。间接绘制按三角形 ID 降序，同深度时保留较小 ID。启用 Hi-Z 时会保留首遍硬光栅的胜者供最终比较。 `--software-seed-depth` 用首遍深度拒绝第二遍软光栅中严格更远的片元。两项可单独或组合测试。
+
+`--software-edge-limit N` 设置软件路径的包围盒边长上限，默认为 32 像素。比较负载时同时看整帧时间、软硬光栅时间和各自的工作量。 `--raster-probe` 回读第二遍软光栅的首遍深度拒绝数和每个活跃 Cluster 的像素测试数。
+
+Sun Temple 可用 `--capture-visibility <bin-path>` 捕获原始 Visibility Buffer。默认文件依次保存软件和硬件结果，`--shared-visibility` 保存合并后的单份结果。每个像素占 64 位，低 32 位为三角形 ID，高 32 位为深度。性能采集时，回读放在预热帧。
+
 ## 第一阶段：已实现的基础闭环
 
 ```text

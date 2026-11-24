@@ -28,6 +28,12 @@ void Mesh::on_load() {
 void Mesh::on_save() {
 }
 
+std::shared_ptr<const render::MeshClusterGeometry> Mesh::prepare_cluster_geometry() {
+    std::scoped_lock lock(cluster_mutex_);
+    if (!cluster_geometry_ && bone_index_.empty()) cluster_geometry_ = render::build_mesh_clusters(position_, index_);
+    return cluster_geometry_;
+}
+
 void Mesh::reverse_triangle_winding(std::vector<uint32_t>& indices) {
     for (size_t last = 2; last < indices.size(); last += 3) {
         std::swap(indices[last - 2], indices[last]);
@@ -63,19 +69,23 @@ void Mesh::set_data(
     const std::vector<Vec2>& tex_coords,
     const std::vector<Vec3>& colors) {
     
-    position_ = positions;
-    normal_ = normals;
-    tangent_ = tangents;
-    tex_coord_ = tex_coords;
-    color_ = colors;
-    index_ = indices;
+    {
+        std::scoped_lock lock(cluster_mutex_);
+        cluster_geometry_.reset();
+        position_ = positions;
+        normal_ = normals;
+        tangent_ = tangents;
+        tex_coord_ = tex_coords;
+        color_ = colors;
+        index_ = indices;
 
-    if (!bone_index_.empty()) {
-        bone_index_.resize(position_.size(), IVec4(-1, -1, -1, -1));
-        bone_weight_.resize(position_.size(), Vec4::Zero());
+        if (!bone_index_.empty()) {
+            bone_index_.resize(position_.size(), IVec4(-1, -1, -1, -1));
+            bone_weight_.resize(position_.size(), Vec4::Zero());
+        }
+        calculate_bounds();
     }
 
-    calculate_bounds();
     create_gpu_buffers();
     mark_dirty();
 }
@@ -140,22 +150,25 @@ void Mesh::calculate_bounds() {
 
 void Mesh::merge(const Mesh& other) {
     assert(!other.position_.empty() && "Mesh::merge: cannot merge empty mesh");
+    {
+        std::scoped_lock lock(cluster_mutex_);
+        cluster_geometry_.reset();
+        const auto vertex_offset = static_cast<uint32_t>(position_.size());
 
-    uint32_t vertex_offset = static_cast<uint32_t>(position_.size());
+        position_.insert(position_.end(), other.position_.begin(), other.position_.end());
+        normal_.insert(normal_.end(), other.normal_.begin(), other.normal_.end());
+        tangent_.insert(tangent_.end(), other.tangent_.begin(), other.tangent_.end());
+        tex_coord_.insert(tex_coord_.end(), other.tex_coord_.begin(), other.tex_coord_.end());
+        color_.insert(color_.end(), other.color_.begin(), other.color_.end());
+        bone_index_.insert(bone_index_.end(), other.bone_index_.begin(), other.bone_index_.end());
+        bone_weight_.insert(bone_weight_.end(), other.bone_weight_.begin(), other.bone_weight_.end());
 
-    position_.insert(position_.end(), other.position_.begin(), other.position_.end());
-    normal_.insert(normal_.end(), other.normal_.begin(), other.normal_.end());
-    tangent_.insert(tangent_.end(), other.tangent_.begin(), other.tangent_.end());
-    tex_coord_.insert(tex_coord_.end(), other.tex_coord_.begin(), other.tex_coord_.end());
-    color_.insert(color_.end(), other.color_.begin(), other.color_.end());
-    bone_index_.insert(bone_index_.end(), other.bone_index_.begin(), other.bone_index_.end());
-    bone_weight_.insert(bone_weight_.end(), other.bone_weight_.begin(), other.bone_weight_.end());
-
-    for (uint32_t idx : other.index_) {
-        index_.push_back(idx + vertex_offset);
+        for (uint32_t idx : other.index_) {
+            index_.push_back(idx + vertex_offset);
+        }
+        calculate_bounds();
     }
 
-    calculate_bounds();
     create_gpu_buffers();
     mark_dirty();
 }

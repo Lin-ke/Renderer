@@ -14,6 +14,7 @@ using MaterialRef = std::shared_ptr<Material>;
 namespace render {
 
 struct DrawMaterial;
+struct MeshClusterGeometry;
 
 /**
  * @brief Simple draw batch structure for basic rendering
@@ -32,6 +33,7 @@ struct DrawBatch {
     MaterialRef material;            // Material for PBR rendering
     BoundingBox bounds;
     std::shared_ptr<const DrawMaterial> material_snapshot;
+    std::shared_ptr<const MeshClusterGeometry> cluster_geometry;
 };
 
 /**

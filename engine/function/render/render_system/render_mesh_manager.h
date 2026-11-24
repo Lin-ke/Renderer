@@ -23,6 +23,7 @@ namespace render {
     class GBufferPass;
     class DeferredLightingPass;
     struct DrawBatch;
+    struct GBufferOutputHandles;
 }
 
 /**
@@ -90,7 +91,7 @@ public:
      */
     void collect_draw_batches(std::vector<render::DrawBatch>& batches);
     void collect_draw_batches(const Scene* scene, std::vector<render::DrawBatch>& batches,
-                              const Mat4* view_projection = nullptr);
+                              const Mat4* view_projection = nullptr, bool cluster_geometry = false);
     const std::vector<render::DrawBatch>& get_current_batches() const { return current_batches_; }
 
     /**
@@ -104,6 +105,8 @@ public:
     void build_rdg(RDGBuilder& builder, RDGTextureHandle color_target,
                    RDGTextureHandle depth_target, const RenderCamera& camera,
                    const RenderLights& lights, bool enable_pbr, bool enable_npr);
+    void build_deferred_lighting(RDGBuilder& builder, RDGTextureHandle color_target,
+        const render::GBufferOutputHandles& gbuffer, const RenderCamera& camera, const RenderLights& lights);
     
     /**
      * @brief Cleanup runtime state for testing (keeps passes initialized)

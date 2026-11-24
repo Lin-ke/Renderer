@@ -105,6 +105,7 @@ void DX12GPUProfiler::begin_frame() {
 
     auto& fq = frame_queries_[write_index_];
     fq.scope_count = 0;
+    fq.statistics_count = 0;
     fq.active = true;
     fq.resolved = false;
     fq.frame_id = ProfileSession::context().frame_id;
@@ -128,9 +129,9 @@ void DX12GPUProfiler::end_frame() {
             fq.readback_buffer.Get(),
             0);
         fq.resolved = true;
-        if (fq.statistics_active && fq.scope_count) {
+        if (fq.statistics_active && fq.statistics_count) {
             cmd_list_->ResolveQueryData(fq.statistics_heap.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
-                0, fq.scope_count, fq.statistics_readback.Get(), 0);
+                0, fq.statistics_count, fq.statistics_readback.Get(), 0);
             fq.statistics_resolved = true;
         }
     }
@@ -152,11 +153,14 @@ void DX12GPUProfiler::begin_scope(const std::string& name) {
     scope_index_ = scope_idx;
     uint32_t ts_idx = scope_idx * 2 + 2;
 
-    fq.scopes[scope_idx].name = name;
-    fq.scopes[scope_idx].pass_id = ProfileSession::context().pass_id;
+    auto& scope = fq.scopes[scope_idx];
+    scope.name = name;
+    scope.pass_id = ProfileSession::context().pass_id;
+    scope.compute = cmd_list_->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    scope.statistics_index = fq.statistics_active && !scope.compute ? fq.statistics_count++ : UINT32_MAX;
     cmd_list_->EndQuery(fq.query_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ts_idx);
-    if (fq.statistics_active)
-        cmd_list_->BeginQuery(fq.statistics_heap.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, scope_idx);
+    if (scope.statistics_index != UINT32_MAX)
+        cmd_list_->BeginQuery(fq.statistics_heap.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, scope.statistics_index);
 }
 
 void DX12GPUProfiler::end_scope() {
@@ -169,8 +173,9 @@ void DX12GPUProfiler::end_scope() {
     scope_index_ = UINT32_MAX;
     uint32_t ts_idx = scope_idx * 2 + 3;
 
-    if (fq.statistics_active)
-        cmd_list_->EndQuery(fq.statistics_heap.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, scope_idx);
+    const uint32_t statistics_index = fq.scopes[scope_idx].statistics_index;
+    if (statistics_index != UINT32_MAX)
+        cmd_list_->EndQuery(fq.statistics_heap.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, statistics_index);
     cmd_list_->EndQuery(fq.query_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ts_idx);
 }
 
@@ -194,6 +199,20 @@ void DX12GPUProfiler::collect_results() {
     }
 
     double frequency = static_cast<double>(freq);
+    uint64_t compute_frequency = 0, graphics_gpu = 0, graphics_cpu = 0, compute_gpu = 0, compute_cpu = 0;
+    LARGE_INTEGER cpu_frequency{};
+    bool calibrated = false;
+    if (std::any_of(fq.scopes.begin(), fq.scopes.begin() + fq.scope_count, [](const auto& scope) { return scope.compute; })) {
+        auto backend = backend_.lock();
+        auto* compute = backend ? backend->get_compute_queue() : nullptr;
+        calibrated = compute && SUCCEEDED(compute->GetTimestampFrequency(&compute_frequency)) && compute_frequency &&
+            QueryPerformanceFrequency(&cpu_frequency) &&
+            SUCCEEDED(queue_->GetClockCalibration(&graphics_gpu, &graphics_cpu)) &&
+            SUCCEEDED(compute->GetClockCalibration(&compute_gpu, &compute_cpu));
+    }
+    const auto delta_ms = [](uint64_t ticks, uint64_t origin, double hz) {
+        return (ticks >= origin ? double(ticks - origin) : -double(origin - ticks)) * 1000.0 / hz;
+    };
     results_.clear();
     results_.reserve(fq.scope_count);
     total_frame_time_ms_ = timestamps[1] >= timestamps[0] ?
@@ -202,7 +221,7 @@ void DX12GPUProfiler::collect_results() {
     D3D12_QUERY_DATA_PIPELINE_STATISTICS* statistics = nullptr;
     auto statistics_status = fq.statistics_status;
     if (fq.statistics_resolved) {
-        D3D12_RANGE range{0, sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS) * fq.scope_count};
+        D3D12_RANGE range{0, sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS) * fq.statistics_count};
         if (FAILED(fq.statistics_readback->Map(0, &range, reinterpret_cast<void**>(&statistics)))) {
             statistics = nullptr;
             statistics_status = "readback_map_failed";
@@ -212,14 +231,22 @@ void DX12GPUProfiler::collect_results() {
     for (uint32_t i = 0; i < fq.scope_count; ++i) {
         uint64_t ts_begin = timestamps[i * 2 + 2];
         uint64_t ts_end = timestamps[i * 2 + 3];
-        float elapsed_ms = 0.0f;
-        if (ts_begin != 0 && ts_end >= ts_begin) {
-            elapsed_ms = static_cast<float>((static_cast<double>(ts_end - ts_begin) / frequency) * 1000.0);
+        const auto& scope = fq.scopes[i];
+        const double scope_frequency = scope.compute ? double(compute_frequency) : frequency;
+        const float elapsed_ms = ts_begin != 0 && ts_end >= ts_begin && scope_frequency > 0.0 ?
+            float(delta_ms(ts_end, ts_begin, scope_frequency)) : 0.0f;
+        float offset_ms = 0.0f;
+        if (!scope.compute) offset_ms = float(delta_ms(ts_begin, timestamps[0], frequency));
+        else if (calibrated) {
+            offset_ms = float(delta_ms(ts_begin, compute_gpu, scope_frequency) +
+                delta_ms(compute_cpu, graphics_cpu, double(cpu_frequency.QuadPart)) -
+                delta_ms(timestamps[0], graphics_gpu, frequency));
         }
-        const float offset_ms = ts_begin >= timestamps[0] ? float(double(ts_begin - timestamps[0]) * 1000.0 / frequency) : 0;
-        results_.push_back({fq.scopes[i].name, elapsed_ms, fq.scopes[i].pass_id, offset_ms});
-        if (statistics) {
-            const auto& value = statistics[i];
+        results_.push_back({scope.name, elapsed_ms, scope.pass_id, std::max(0.0f, offset_ms)});
+        results_.back().queue = scope.compute ? "compute" : "graphics";
+        results_.back().offset_valid = !scope.compute || calibrated;
+        if (statistics && scope.statistics_index != UINT32_MAX) {
+            const auto& value = statistics[scope.statistics_index];
             results_.back().pipeline_statistics = {true, value.IAVertices, value.IAPrimitives,
                 value.VSInvocations, value.CPrimitives, value.PSInvocations, value.CSInvocations};
         }

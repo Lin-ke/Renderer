@@ -2,6 +2,7 @@
 
 #include "engine/core/dependency_graph/dependency_graph.h"
 #include "engine/core/log/Log.h"
+#include "engine/core/memory/memory.h"
 #include "engine/main/engine_context.h"
 #include "engine/function/render/graph/rdg_edge.h"
 #include "engine/function/render/graph/rdg_handle.h"
@@ -11,6 +12,7 @@
 #include "engine/function/render/rhi/rhi_resource.h"
 
 #include "engine/core/utils/profiler.h"
+#include "engine/core/utils/profile_probe.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -18,6 +20,7 @@
 #include <vector>
 #include <format>
 #include <fstream>
+#include <memory_resource>
 
 DEFINE_LOG_TAG(LogRDGBuilder, "RDGBuilder");
 
@@ -130,6 +133,70 @@ bool RDGBuilder::execute_compiled(RHICommandListRef command, uint32_t frame_slot
     return prepare_pipeline(frame_slot, [&](uint32_t) { return command; }, false);
 }
 
+bool RDGBuilder::has_async_compute() const {
+    return std::ranges::any_of(execution_passes_, [](const auto* pass) { return pass->uses_async_compute(); });
+}
+
+bool RDGBuilder::record_async_pipeline(uint32_t frame_slot, std::vector<RDGQueueCommands>& steps) {
+    if (!compiled_ || !has_async_compute()) return false;
+    const auto new_commands = [] { return std::make_shared<RHICommandList>(CommandListInfo{}); };
+    const auto can_overlap = [&](RDGPassNodeRef compute, RDGPassNodeRef graphics) {
+        if (graphics->node_type() != RDG_PASS_NODE_TYPE_RENDER) return false;
+        const auto dependencies = compiled_dependencies_.find(graphics->ID());
+        if (dependencies != compiled_dependencies_.end() &&
+            std::ranges::find(dependencies->second, compute->ID()) != dependencies->second.end()) return false;
+        for (const auto& [compute_edge, compute_texture] : compute->texture_edges_)
+            for (const auto& [graphics_edge, graphics_texture] : graphics->texture_edges_)
+                if (resource_key(compute_texture) == resource_key(graphics_texture)) return false;
+        const auto backing = [](RDGBufferNodeRef node) -> const RHIBuffer* {
+            if (!node->buffer_) return nullptr;
+            const auto allocation = node->buffer_->get_backing_buffer();
+            return allocation ? allocation.get() : node->buffer_.get();
+        };
+        for (const auto& [compute_edge, compute_buffer] : compute->buffer_edges_) {
+            const auto* compute_backing = backing(compute_buffer);
+            for (const auto& [graphics_edge, graphics_buffer] : graphics->buffer_edges_) {
+                if (resource_key(compute_buffer) != resource_key(graphics_buffer) &&
+                    (!compute_backing || compute_backing != backing(graphics_buffer))) continue;
+                if (!compute_edge->as_shader_read || !graphics_edge->as_shader_read ||
+                    compute_edge->is_output() || graphics_edge->is_output() ||
+                    compute_edge->state != graphics_edge->state || compute_edge->type != graphics_edge->type) return false;
+            }
+        }
+        return true;
+    };
+    const auto count = execution_passes_.size();
+    std::vector<RHICommandListRef> commands(count + 1);
+    std::vector<std::pair<RHICommandListRef, RHICommandListRef>> async_barriers(count);
+    steps.clear();
+    auto graphics = new_commands();
+    for (size_t i = 0; i < count; ++i) {
+        if (!execution_passes_[i]->uses_async_compute()) {
+            commands[i] = graphics;
+            continue;
+        }
+        auto compute = new_commands();
+        auto after_join = new_commands();
+        commands[i] = compute;
+        async_barriers[i] = {graphics, after_join};
+        RHICommandListRef parallel;
+        if (i + 1 < count && can_overlap(execution_passes_[i], execution_passes_[i + 1])) {
+            parallel = new_commands();
+            commands[++i] = parallel;
+        }
+        steps.push_back({graphics, compute, parallel});
+        graphics = std::move(after_join);
+    }
+    steps.push_back({graphics, {}, {}});
+    commands.back() = graphics;
+    // Graphics performs transitions around the fork and join. Compute lists only dispatch.
+    return prepare_pipeline(frame_slot, [&](uint32_t index) { return commands[index]; }, true,
+        [&](uint32_t index, bool after) {
+            const auto& [before_fork, after_join] = async_barriers[index];
+            return before_fork ? (after ? after_join : before_fork) : commands[index];
+        });
+}
+
 bool RDGBuilder::set_texture_final_state(RDGTextureHandle handle, RHIResourceState state) {
     auto* node = dynamic_cast<RDGTextureNode*>(graph_->GetNode(handle.id()));
     if (!node || (!node->is_imported() && !node->is_exported_)) return false;
@@ -138,7 +205,7 @@ bool RDGBuilder::set_texture_final_state(RDGTextureHandle handle, RHIResourceSta
 }
 
 bool RDGBuilder::prepare_pipeline(uint32_t frame_slot, const std::function<RHICommandListRef(uint32_t)>& command_for_pass,
-    bool validate_access) {
+    bool validate_access, const std::function<RHICommandListRef(uint32_t, bool)>& command_for_barrier) {
     if (!compiled_) return false;
     compile_info_.error.clear();
     frame_slot_ = frame_slot;
@@ -178,8 +245,14 @@ bool RDGBuilder::prepare_pipeline(uint32_t frame_slot, const std::function<RHICo
         PROFILE_SCOPE("RDGPass");
         command->gpu_timestamp_begin(pass->name());
         command->push_event(pass->name());
-        plan_pass_barriers(pass, command, textures, buffers, false);
-        if (validate_access) validate_pass_accesses(pass, command);
+        {
+            ProfileProbe probe("RDG_PreBarriers");
+            plan_pass_barriers(pass, command_for_barrier ? command_for_barrier(pass->execution_index(), false) : command, textures, buffers, false);
+        }
+        if (validate_access) {
+            ProfileProbe probe("RDG_BuildAccessChecks");
+            validate_pass_accesses(pass, command);
+        }
         switch (pass->node_type()) {
             case RDG_PASS_NODE_TYPE_RENDER: execute_pass(static_cast<RDGRenderPassNodeRef>(pass), command); break;
             case RDG_PASS_NODE_TYPE_COMPUTE: execute_pass(static_cast<RDGComputePassNodeRef>(pass), command); break;
@@ -195,7 +268,10 @@ bool RDGBuilder::prepare_pipeline(uint32_t frame_slot, const std::function<RHICo
             ERR(LogRDGBuilder, "{}", compile_info_.error);
             return false;
         }
-        plan_pass_barriers(pass, command, textures, buffers, true);
+        {
+            ProfileProbe probe("RDG_PostBarriers");
+            plan_pass_barriers(pass, command_for_barrier ? command_for_barrier(pass->execution_index(), true) : command, textures, buffers, true);
+        }
         command->pop_event();
         command->gpu_timestamp_end();
         release_pass_views(pass);
@@ -215,7 +291,7 @@ bool RDGBuilder::prepare_pipeline(uint32_t frame_slot, const std::function<RHICo
             release(node, RESOURCE_STATE_COMMON);
         });
         pass->for_each_buffer([&](RDGBufferEdgeRef, RDGBufferNodeRef node) {
-            if (!node->buffer_) return;
+            if (node->is_imported() || !node->buffer_) return;
             release(node, RESOURCE_STATE_COMMON);
         });
     }
@@ -310,9 +386,9 @@ void RDGBuilder::plan_pass_barriers(RDGPassNodeRef pass, const RHICommandListRef
     const bool present_copy = pass->node_type() == RDG_PASS_NODE_TYPE_PRESENT && pass->InEdges<RDGTextureEdge>().size() > 1;
     std::optional<NodeID> read_only_depth;
     if (!after && pass->node_type() == RDG_PASS_NODE_TYPE_RENDER) {
-        for (auto* edge : pass->InEdges<RDGTextureEdge>()) {
+        for (const auto& [edge, node] : pass->texture_edges_) {
             if (edge->read_only_depth) {
-                read_only_depth = resource_key(edge->From<RDGTextureNode>());
+                read_only_depth = resource_key(node);
                 break;
             }
         }
@@ -331,10 +407,8 @@ void RDGBuilder::plan_pass_barriers(RDGPassNodeRef pass, const RHICommandListRef
             state = RESOURCE_STATE_DEPTH_STENCIL_READ;
         plan_texture_barriers(node, range, state, command, textures);
     });
-    pass->for_each_buffer([&](RDGBufferEdgeRef edge, RDGBufferNodeRef node) {
-        if ((edge->is_output() && !edge->as_buffer_write) != after) return;
+    for (const auto& [edge, node] : pass->buffer_barriers_[after]) {
         auto resource = resolve(node);
-        if (resource->get_info().memory_usage != MEMORY_USAGE_GPU_ONLY) return;
         if (auto backing = resource->get_backing_buffer()) resource = std::move(backing);
         const auto state = edge->as_shader_read && edge->type == RESOURCE_TYPE_UNIFORM_BUFFER ?
             RESOURCE_STATE_VERTEX_BUFFER : edge->state;
@@ -344,12 +418,20 @@ void RDGBuilder::plan_pass_barriers(RDGPassNodeRef pass, const RHICommandListRef
             command->buffer_barrier({resource, previous, state});
             previous = state;
         }
-    });
+    }
 }
 
 void RDGBuilder::validate_pass_accesses(RDGPassNodeRef pass, const RHICommandListRef& command) {
-    std::unordered_multimap<RHIBuffer*, RHIResourceState> buffer_accesses;
-    std::unordered_multimap<RHITexture*, std::pair<RHIResourceState, TextureSubresourceRange>> texture_accesses;
+    struct AccessChecks {
+        std::pmr::monotonic_buffer_resource storage{memory::resource(memory::Category::RenderGraph)};
+        std::pmr::unordered_multimap<RHIBuffer*, RHIResourceState> buffers{&storage};
+        std::pmr::unordered_multimap<RHITexture*, std::pair<RHIResourceState, TextureSubresourceRange>> textures{&storage};
+    };
+    auto checks = std::make_shared<AccessChecks>();
+    auto& buffer_accesses = checks->buffers;
+    auto& texture_accesses = checks->textures;
+    buffer_accesses.reserve(pass->buffer_edges_.size());
+    texture_accesses.reserve(pass->texture_edges_.size());
     pass->for_each_buffer([&](RDGBufferEdgeRef edge, RDGBufferNodeRef node) {
         if (edge->is_output() && !edge->as_buffer_write) return;
         buffer_accesses.emplace(resolve(node).get(), edge->as_shader_read && edge->type == RESOURCE_TYPE_UNIFORM_BUFFER ?
@@ -362,24 +444,28 @@ void RDGBuilder::validate_pass_accesses(RDGPassNodeRef pass, const RHICommandLis
         auto state = edge->state;
         if (edge->as_present && pass->InEdges<RDGTextureEdge>().size() > 1)
             state = RESOURCE_STATE_TRANSFER_DST;
-        texture_accesses.emplace(resolve(node).get(), std::pair{state, range});
+        auto* resource = resolve(node).get();
+        const auto access = std::pair{state, range};
+        const auto [begin, end] = texture_accesses.equal_range(resource);
+        if (std::none_of(begin, end, [&](const auto& entry) { return entry.second == access; }))
+            texture_accesses.emplace(resource, access);
     });
     auto fail = [this, pass](const RHIResource& resource) {
         compile_info_.error = "RDG pass '" + pass->name() + "' used an undeclared resource: " + resource.get_name();
     };
-    command->set_access_checks([buffer_accesses = std::move(buffer_accesses), fail](const RHIBufferRef& resource, RHIResourceState state) {
+    command->set_access_checks([checks, fail](const RHIBufferRef& resource, RHIResourceState state) {
         if (!resource) return;
         if (state == RESOURCE_STATE_VERTEX_BUFFER &&
             (resource->get_info().type & RESOURCE_TYPE_UNIFORM_BUFFER) &&
             resource->get_info().memory_usage != MEMORY_USAGE_GPU_ONLY) return;
-        const auto [begin, end] = buffer_accesses.equal_range(resource.get());
+        const auto [begin, end] = checks->buffers.equal_range(resource.get());
         if (std::none_of(begin, end, [state](const auto& entry) { return entry.second == state; })) fail(*resource);
-    }, [texture_accesses = std::move(texture_accesses), fail](const RHITextureRef& resource, RHIResourceState state, TextureSubresourceRange range) {
+    }, [checks, fail](const RHITextureRef& resource, RHIResourceState state, TextureSubresourceRange range) {
         if (!resource) return;
         const auto& defaults = resource->get_default_subresource_range();
         const auto mip_end = range.level_count ? range.base_mip_level + range.level_count : defaults.level_count;
         const auto layer_end = range.layer_count ? range.base_array_layer + range.layer_count : defaults.layer_count;
-        const auto [begin, end] = texture_accesses.equal_range(resource.get());
+        const auto [begin, end] = checks->textures.equal_range(resource.get());
         for (auto layer = range.base_array_layer; layer < layer_end; ++layer) {
             for (auto mip = range.base_mip_level; mip < mip_end; ++mip) {
                 if (std::none_of(begin, end, [&](const auto& entry) {
@@ -502,6 +588,25 @@ void RDGBuilder::release_pass_views(RDGPassNodeRef pass) {
 void RDGBuilder::execute_pass(RDGRenderPassNodeRef pass, const RHICommandListRef& command) {
     prepare_descriptor_set(pass);
 
+    std::vector<RHITextureViewRef> sampled_views;
+    sampled_views.reserve(pass->sampled_views_.size());
+    for (auto* edge : pass->sampled_views_) {
+        auto* node = edge->From<RDGTextureNode>();
+        auto texture = resolve(node);
+        RHITextureViewRef view;
+        if (texture) {
+            const auto type = texture->get_info().type & RESOURCE_TYPE_TEXTURE_CUBE ? VIEW_TYPE_CUBE : VIEW_TYPE_2D;
+            view = EngineContext::rhi()->create_texture_view({
+                .texture = texture, .view_type = type, .subresource = edge->subresource
+            });
+        }
+        if (!view) {
+            compile_info_.error = "RDG pass '" + pass->name() + "' could not prepare a sampled view for '" + node->name() + "'";
+            return;
+        }
+        sampled_views.push_back(std::move(view));
+    }
+
     RHIRenderPassInfo render_pass_info = {};
     prepare_render_target(pass, render_pass_info);
 
@@ -513,13 +618,15 @@ void RDGBuilder::execute_pass(RDGRenderPassNodeRef pass, const RHICommandListRef
         .command = command,
         .builder = this,
         .descriptors = pass->descriptor_sets_,
-        .frame_slot = frame_slot_
+        .frame_slot = frame_slot_,
+        .sampled_views = sampled_views
     };
     context.pass_index[0] = pass->pass_index_[0];
     context.pass_index[1] = pass->pass_index_[1];
     context.pass_index[2] = pass->pass_index_[2];
     
     if (pass->execute_) {
+        ProfileProbe probe("RDG_RenderCallback");
         pass->execute_(context);
     }
 
@@ -811,16 +918,66 @@ RDGRenderPassBuilder& RDGRenderPassBuilder::index_read(const RHIBufferRef& buffe
     return *this;
 }
 RDGRenderPassBuilder& RDGRenderPassBuilder::sample(RDGTextureHandle texture, TextureSubresourceRange range) {
-    auto* edge = graph_->CreateEdge<RDGTextureEdge>();
-    edge->state = RESOURCE_STATE_SHADER_RESOURCE;
-    edge->subresource = range;
-    graph_->Link(graph_->GetNode(texture.id()), pass_, edge);
+    declare_sample(static_cast<RDGTextureNodeRef>(graph_->GetNode(texture.id())), {}, range);
     return *this;
 }
 RDGRenderPassBuilder& RDGRenderPassBuilder::sample(const RHITextureRef& texture) {
-    if (texture) sample(builder_->create_texture("ExternalSample").import(texture, RESOURCE_STATE_SHADER_RESOURCE).finish());
+    if (texture) declare_sample(nullptr, texture, {});
     return *this;
 }
+
+RDGSampledViewHandle RDGRenderPassBuilder::sample_view(RDGTextureHandle texture, TextureSubresourceRange range) {
+    return request_sampled_view(declare_sample(static_cast<RDGTextureNodeRef>(graph_->GetNode(texture.id())), {}, range));
+}
+
+RDGSampledViewHandle RDGRenderPassBuilder::sample_view(const RHITextureRef& texture, TextureSubresourceRange range) {
+    return texture ? request_sampled_view(declare_sample(nullptr, texture, range)) : RDGSampledViewHandle{};
+}
+
+RDGRenderPassNode::SampledRead& RDGRenderPassBuilder::declare_sample(RDGTextureNodeRef node,
+    const RHITextureRef& texture, TextureSubresourceRange range) {
+    const auto& info = node ? node->get_info() : texture->get_info();
+    const auto mips = info.mip_levels ? info.mip_levels : info.extent.mip_size();
+    if (!range.aspect) {
+        range.aspect = is_depth_stencil_format(info.format) ? TEXTURE_ASPECT_DEPTH_STENCIL :
+            is_depth_format(info.format) ? TEXTURE_ASPECT_DEPTH : TEXTURE_ASPECT_COLOR;
+    }
+    if (!range.level_count && range.base_mip_level < mips)
+        range.level_count = mips - range.base_mip_level;
+    if (!range.layer_count && range.base_array_layer < info.array_layers)
+        range.layer_count = info.array_layers - range.base_array_layer;
+
+    const auto* resource = node ? node->get_texture().get() : texture.get();
+    using SampledTexture = RDGRenderPassNode::SampledTexture;
+    const auto key = resource ? SampledTexture{resource} : SampledTexture{node};
+    const auto [begin, end] = pass_->sampled_reads_.equal_range(key);
+    for (auto it = begin; it != end; ++it) {
+        if (it->second.edge->subresource == range) return it->second;
+    }
+
+    if (!node) {
+        if (begin != end) {
+            node = begin->second.edge->From<RDGTextureNode>();
+        } else {
+            auto handle = builder_->create_texture("ExternalSample").import(texture, RESOURCE_STATE_SHADER_RESOURCE).finish();
+            node = static_cast<RDGTextureNodeRef>(graph_->GetNode(handle.id()));
+        }
+    }
+    auto* edge = graph_->CreateEdge<RDGTextureEdge>();
+    edge->state = RESOURCE_STATE_SHADER_RESOURCE;
+    edge->subresource = range;
+    graph_->Link(node, pass_, edge);
+    return pass_->sampled_reads_.emplace(key, RDGRenderPassNode::SampledRead{edge, {}})->second;
+}
+
+RDGSampledViewHandle RDGRenderPassBuilder::request_sampled_view(RDGRenderPassNode::SampledRead& sample) {
+    if (sample.view.index == UINT32_MAX) {
+        sample.view.index = static_cast<uint32_t>(pass_->sampled_views_.size());
+        pass_->sampled_views_.push_back(sample.edge);
+    }
+    return sample.view;
+}
+
 RDGComputePassBuilder& RDGComputePassBuilder::indirect_read(RDGBufferHandle buffer, uint32_t offset, uint32_t size) {
     add_buffer_access(graph_, pass_, buffer, RESOURCE_STATE_INDIRECT_ARGUMENT, false, offset, size);
     return *this;
@@ -1015,8 +1172,8 @@ RDGRenderPassBuilder& RDGRenderPassBuilder::output_read_write(RDGTextureHandle t
     return *this;
 }
 
-RDGRenderPassBuilder& RDGRenderPassBuilder::execute(const RDGPassExecuteFunc& execute) {
-    pass_->execute_ = execute;
+RDGRenderPassBuilder& RDGRenderPassBuilder::execute(RDGPassExecuteFunc execute) {
+    pass_->execute_ = std::move(execute);
     return *this;
 }
 

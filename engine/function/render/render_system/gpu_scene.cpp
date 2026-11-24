@@ -1,16 +1,19 @@
 #include "gpu_scene.h"
 #include "engine/function/render/render_pass/draw_material.h"
 #include "engine/main/engine_context.h"
+#include "render_system.h"
 #include "engine/core/utils/profiler.h"
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <unordered_map>
 
 DEFINE_LOG_TAG(LogGpuScene, "GpuScene");
 
 namespace render {
 
-std::shared_ptr<GpuSceneFrame> GpuSceneFrame::create(const std::vector<DrawBatch>& instances, const Mat4& view_projection) {
+std::shared_ptr<GpuSceneFrame> GpuSceneFrame::create(const std::vector<DrawBatch>& instances, const Mat4& view_projection,
+    RHIDescriptorSetRef indexed_textures) {
     PROFILE_FUNCTION();
     // One-dimensional SM5 dispatch, with 64 candidates per group.
     if (instances.size() > 65535u * 64u) {
@@ -18,9 +21,11 @@ std::shared_ptr<GpuSceneFrame> GpuSceneFrame::create(const std::vector<DrawBatch
         return nullptr;
     }
     auto frame = std::make_shared<GpuSceneFrame>();
+    frame->indexed_textures_ = std::move(indexed_textures);
     frame->instances_ = instances;
     frame->view_.view_projection = view_projection;
     frame->view_.instance_count = static_cast<uint32_t>(instances.size());
+    std::unordered_map<const DrawMaterial*, uint32_t> material_indices;
     for (const auto& instance : instances) {
         if (!instance.vertex_buffer || !instance.index_buffer) return nullptr;
         const auto& positions = instance.vertex_buffer->get_info();
@@ -32,17 +37,43 @@ std::shared_ptr<GpuSceneFrame> GpuSceneFrame::create(const std::vector<DrawBatch
             ERR(LogGpuScene, "GPU Driven solid rendering requires immutable float3 positions and uint32 indices");
             return nullptr;
         }
-        auto position_page = instance.vertex_buffer->get_backing_buffer();
-        auto index_page = instance.index_buffer->get_backing_buffer();
-        if (!position_page) position_page = instance.vertex_buffer;
-        if (!index_page) index_page = instance.index_buffer;
-        if (position_page->get_info().size > UINT32_MAX || index_page->get_info().size > UINT32_MAX) return nullptr;
+        auto backing = [](const RHIBufferRef& buffer) {
+            auto page = buffer->get_backing_buffer();
+            return page ? page : buffer;
+        };
+        DrawGroup candidate;
+        candidate.attributes[0] = backing(instance.vertex_buffer);
+        candidate.indices = backing(instance.index_buffer);
+        if (candidate.attributes[0]->get_info().size > UINT32_MAX || candidate.indices->get_info().size > UINT32_MAX)
+            return nullptr;
+        if (frame->indexed_textures_) {
+            const auto& material = instance.material_snapshot;
+            if (!material || !material->pbr || !(material->pass_mask & PASS_MASK_DEFERRED_PASS) ||
+                (material->pass_mask & PASS_MASK_NPR_FORWARD)) return nullptr;
+            candidate.cull_mode = material->cull_mode < CULL_MODE_MAX_ENUM ? material->cull_mode : CULL_MODE_BACK;
+            const bool alpha_mask = material->pbr->alpha_clip > 0.0f && material->pbr->use_albedo_map > 0.5f;
+            candidate.writes_prepass = material->use_for_depth_pass && !alpha_mask;
+            const std::array attributes{instance.normal_buffer, instance.texcoord_buffer, instance.tangent_buffer};
+            constexpr std::array strides{sizeof(Vec3), sizeof(Vec2), sizeof(Vec4)};
+            for (size_t i = 0; i < attributes.size(); ++i) {
+                const auto& buffer = attributes[i];
+                if (!buffer || buffer->get_info().memory_usage != MEMORY_USAGE_GPU_ONLY ||
+                    buffer->get_info().stride != strides[i] || buffer->get_buffer_offset() % strides[i] ||
+                    buffer->get_info().size / strides[i] < positions.size / sizeof(Vec3)) return nullptr;
+                candidate.attributes[i + 1] = backing(buffer);
+                if (candidate.attributes[i + 1]->get_info().size > UINT32_MAX) return nullptr;
+            }
+            const auto [entry, inserted] = material_indices.try_emplace(material.get(), uint32_t(frame->materials_.size()));
+            if (inserted) frame->materials_.push_back(material);
+            frame->material_indices_.push_back(entry->second);
+        }
         auto found = std::find_if(frame->groups_.begin(), frame->groups_.end(), [&](const auto& group) {
-            return group.positions == position_page && group.indices == index_page;
+            return group.attributes == candidate.attributes && group.indices == candidate.indices &&
+                group.cull_mode == candidate.cull_mode && group.writes_prepass == candidate.writes_prepass;
         });
         const auto group_index = static_cast<uint32_t>(found - frame->groups_.begin());
         if (found == frame->groups_.end()) {
-            frame->groups_.push_back({std::move(position_page), std::move(index_page)});
+            frame->groups_.push_back(std::move(candidate));
         }
         frame->instance_groups_.push_back(group_index);
         ++frame->groups_[group_index].capacity;
@@ -57,6 +88,10 @@ std::shared_ptr<GpuSceneFrame> GpuSceneFrame::create(const std::vector<DrawBatch
         .stride = sizeof(GpuSceneInstance), .memory_usage = MEMORY_USAGE_GPU_ONLY, .type = RESOURCE_TYPE_BUFFER};
     frame->upload_info_ = {.size = frame->instance_info_.size, .memory_usage = MEMORY_USAGE_CPU_TO_GPU, .type = RESOURCE_TYPE_BUFFER};
     frame->view_info_ = {.size = sizeof(GpuSceneView), .memory_usage = MEMORY_USAGE_CPU_TO_GPU, .type = RESOURCE_TYPE_UNIFORM_BUFFER};
+    if (frame->indexed_textures_) {
+        frame->material_info_ = {.size = std::max(size_t{1}, frame->materials_.size()) * sizeof(GpuSceneMaterial),
+            .stride = sizeof(GpuSceneMaterial), .memory_usage = MEMORY_USAGE_CPU_TO_GPU, .type = RESOURCE_TYPE_BUFFER};
+    }
     return frame;
 }
 
@@ -71,6 +106,11 @@ bool GpuScene::prepare(GpuSceneFrame& frame, uint32_t frame_slot) {
     };
     if (!ensure(resources.upload, frame.upload_info_) || !ensure(resources.instances, frame.instance_info_) ||
         !ensure(resources.view, frame.view_info_)) return false;
+    if (frame.indexed_textures_) {
+        if (!ensure(resources.materials, frame.material_info_)) return false;
+        frame.material_buffer_ = resources.materials;
+        if (!prepare_materials(frame)) return false;
+    }
     std::vector<GpuSceneInstance> data(std::max(1u, frame.instance_count()));
     for (size_t i = 0; i < frame.instances_.size(); ++i) {
         const auto& input = frame.instances_[i]; auto& output = data[i];
@@ -90,6 +130,13 @@ bool GpuScene::prepare(GpuSceneFrame& frame, uint32_t frame_slot) {
         output.vertex_offset = static_cast<uint32_t>(input.vertex_buffer->get_buffer_offset() / sizeof(Vec3));
         output.draw_group = frame.instance_groups_[i];
         output.first_draw = frame.groups_[output.draw_group].first_draw;
+        if (frame.indexed_textures_) {
+            output.normal_offset = static_cast<uint32_t>(input.normal_buffer->get_buffer_offset() / sizeof(Vec3));
+            output.texcoord_offset = static_cast<uint32_t>(input.texcoord_buffer->get_buffer_offset() / sizeof(Vec2));
+            output.tangent_offset = static_cast<uint32_t>(input.tangent_buffer->get_buffer_offset() / sizeof(Vec4));
+            output.inv_model = input.inv_model_matrix;
+            output.material_index = frame.material_indices_[i];
+        }
     }
     auto* mapped = resources.upload->map(); if (!mapped) return false;
     memcpy(mapped, data.data(), size_t(frame.instance_info_.size));
@@ -104,7 +151,40 @@ bool GpuScene::prepare(GpuSceneFrame& frame, uint32_t frame_slot) {
 
 bool GpuSceneFrame::bind(RDGBuilder& graph) const {
     return prepared_ && graph.bind_external_buffer(instances_handle_, instances_buffer_) &&
-        graph.bind_external_buffer(upload_handle_, upload_buffer_) && graph.bind_external_buffer(view_handle_, view_buffer_);
+        graph.bind_external_buffer(upload_handle_, upload_buffer_) && graph.bind_external_buffer(view_handle_, view_buffer_) &&
+        (!indexed_textures_ || graph.bind_external_buffer(material_handle_, material_buffer_));
+}
+
+bool GpuScene::prepare_materials(GpuSceneFrame& frame) {
+    PROFILE_FUNCTION();
+    auto backend = EngineContext::rhi();
+    auto* render_system = EngineContext::render_system();
+    const auto fallbacks = GBufferPass::fallback_textures(*render_system);
+    std::unordered_map<const RHITexture*, uint32_t> texture_indices;
+    std::vector<GpuSceneMaterial> data(frame.materials_.size());
+    for (size_t i = 0; i < frame.materials_.size(); ++i) {
+        const auto& material = *frame.materials_[i];
+        auto& output = data[i];
+        output.parameters = *material.pbr;
+        for (uint32_t slot = 0; slot < material.textures.size(); ++slot) {
+            const auto& texture = material.textures[slot] ? material.textures[slot] : fallbacks[slot];
+            const auto [entry, inserted] = texture_indices.try_emplace(texture.get(), 0);
+            if (inserted) {
+                auto view = backend->create_texture_view({.texture = texture, .view_type = VIEW_TYPE_2D,
+                    .subresource = {.aspect = TEXTURE_ASPECT_COLOR}});
+                const auto index = frame.indexed_textures_->index_texture(view);
+                if (!index) return false;
+                entry->second = *index;
+            }
+            output.texture_indices[slot] = entry->second;
+        }
+    }
+    auto* mapped = frame.material_buffer_->map();
+    if (!mapped) return false;
+    const auto size = data.size() * sizeof(GpuSceneMaterial);
+    memcpy(mapped, data.data(), size);
+    frame.material_buffer_->unmap_written_range(0, size);
+    return true;
 }
 
 void GpuSceneFrame::record_uploads(RDGPassContext context) const {

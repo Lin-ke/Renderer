@@ -19,7 +19,6 @@ DepthPrePass::~DepthPrePass() {
     for (auto& buf : per_frame_buffers_) {
         if (buf) buf->destroy();
     }
-    if (per_object_buffer_) per_object_buffer_->destroy();
 }
 
 void DepthPrePass::init() {
@@ -65,16 +64,6 @@ void DepthPrePass::create_uniform_buffers() {
         per_frame_buffers_[i] = backend->create_buffer(frame_info);
     }
 
-    // Per-object buffer
-    // TODO: Ideally this should use dynamic offsets or a large ring buffer to prevent 
-    // overwriting data within the same frame. For now, we use a single buffer which 
-    // is technically incorrect for multiple objects but matches current project patterns.
-    RHIBufferInfo obj_info = {};
-    obj_info.size = sizeof(PerObjectData);
-    obj_info.type = RESOURCE_TYPE_UNIFORM_BUFFER;
-    obj_info.memory_usage = MEMORY_USAGE_CPU_TO_GPU;
-    obj_info.creation_flag = BUFFER_CREATION_PERSISTENT_MAP;
-    per_object_buffer_ = backend->create_buffer(obj_info);
 }
 
 void DepthPrePass::create_pipeline() {
@@ -82,6 +71,7 @@ void DepthPrePass::create_pipeline() {
     if (!backend || !vertex_shader_) return;
 
     RHIRootSignatureInfo root_info = {};
+    root_info.add_push_constant({.size = sizeof(Mat4), .frequency = SHADER_FREQUENCY_VERTEX, .binding = 1});
     root_info.add_entry_from_reflect(vertex_shader_->shader_);
     root_signature_ = backend->create_root_signature(root_info);
     if (root_signature_) descriptor_set_ = root_signature_->create_descriptor_set(0);
@@ -177,6 +167,7 @@ void DepthPrePass::build(RDGBuilder& builder, RDGTextureHandle depth_target, con
             }
             descriptor_set_->write_buffer(0, current_frame_buffer);
         }
+        cmd->bind_descriptor_set(descriptor_set_, 0);
 
         // Draw Batches
         for (const auto& batch : batches) {
@@ -184,20 +175,6 @@ void DepthPrePass::build(RDGBuilder& builder, RDGTextureHandle depth_target, con
             // in foliage do not occlude the scene during this opaque prepass.
             if (batch.material_snapshot ? !batch.material_snapshot->use_for_depth_pass
                                         : batch.material && !batch.material->use_for_depth_pass()) continue;
-            // Update PerObject Buffer
-            if (per_object_buffer_) {
-                PerObjectData obj_data;
-                obj_data.model = batch.model_matrix;
-                obj_data.inv_model = batch.inv_model_matrix;
-                
-                void* mapped = per_object_buffer_->map();
-                if (mapped) {
-                    memcpy(mapped, &obj_data, sizeof(PerObjectData));
-                    per_object_buffer_->unmap();
-                }
-                descriptor_set_->write_buffer(1, per_object_buffer_);
-            }
-
             // Vertex Buffer
             if (batch.vertex_buffer) {
                 cmd->bind_vertex_buffer(batch.vertex_buffer, 0, 0);
@@ -206,8 +183,9 @@ void DepthPrePass::build(RDGBuilder& builder, RDGTextureHandle depth_target, con
 
             // Draw
             if (batch.index_buffer) {
+                auto model = batch.model_matrix;
+                cmd->push_constants(&model, sizeof(model), SHADER_FREQUENCY_VERTEX);
                 cmd->bind_index_buffer(batch.index_buffer, 0);
-                cmd->bind_descriptor_set(descriptor_set_, 0);
                 cmd->draw_indexed(batch.index_count, 1, batch.index_offset, 0, 0);
             }
         }

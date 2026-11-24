@@ -777,6 +777,8 @@ struct RHIRenderPassInfo {
 };
 
 struct RHIRootSignatureInfo {
+    bool directly_indexed_resources = false;
+
     // (set, register namespace, binding) identifies a binding. b0/t0/u0/s0
     // are independent; set maps to the HLSL register space.
     const ShaderResourceEntry* find_entry(uint32_t set, uint32_t binding, ResourceType type) const;

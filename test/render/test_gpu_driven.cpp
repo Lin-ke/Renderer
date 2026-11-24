@@ -214,6 +214,198 @@ TEST_CASE("Renderer submits an immutable GPU Driven packet", "[render][gpu_drive
     test_utils::TestContext::reset();
 }
 
+TEST_CASE("GPU GBuffer indexes different material textures and preserves masked holes", "[render][gpu_driven][dx12]") {
+    test_utils::TestContext::reset();
+    auto backend = EngineContext::rhi();
+    if (!backend->supports_direct_resource_indexing()) SKIP("Shader Model 6.6 and Resource Binding Tier 3 required");
+    backend->check_debug_messages();
+    render::GpuDrivenPass pass;
+    REQUIRE(pass.init());
+    REQUIRE(pass.supports_gbuffer());
+
+    const auto material = [&](Pixel pixel, bool masked = false) {
+        auto texture = backend->create_texture({.format = FORMAT_R8G8B8A8_UNORM, .extent = {1, 1, 1},
+            .type = RESOURCE_TYPE_TEXTURE});
+        REQUIRE(texture);
+        REQUIRE(backend->get_immediate_command()->upload_texture(pixel, texture, {TEXTURE_ASPECT_COLOR, 0, 0, 1}));
+        auto result = std::make_shared<render::DrawMaterial>();
+        result->pass_mask = PASS_MASK_DEFERRED_PASS;
+        result->cull_mode = CULL_MODE_NONE;
+        result->pbr = render::GBufferMaterialData{.albedo = Vec4(1, 1, 1, 1), .roughness = 1,
+            .alpha_clip = masked ? 0.5f : 0.0f, .use_albedo_map = 1};
+        result->textures[0] = texture;
+        return result;
+    };
+    auto left = rectangle(false, -0.5f, Vec4(1, 1, 1, 1), 1);
+    auto right = left;
+    right.model_matrix.m[3][0] = 0.5f;
+    const auto attribute = [&](const auto& data) {
+        return backend->create_static_buffer({.size = sizeof(data), .stride = sizeof(data[0]),
+            .type = RESOURCE_TYPE_VERTEX_BUFFER}, data.data());
+    };
+    std::array<Vec3, 4> normals;
+    std::array<Vec2, 4> uv;
+    std::array<Vec4, 4> tangents;
+    normals.fill(Vec3(0, 0, 1)); uv.fill(Vec2(0.5f, 0.5f)); tangents.fill(Vec4(1, 0, 0, 1));
+    left.normal_buffer = right.normal_buffer = attribute(normals);
+    left.texcoord_buffer = right.texcoord_buffer = attribute(uv);
+    left.tangent_buffer = right.tangent_buffer = attribute(tangents);
+    REQUIRE((left.normal_buffer && left.texcoord_buffer && left.tangent_buffer));
+    right.material_snapshot = material(green);
+    auto mask = left;
+    mask.model_matrix.m[3][2] = 0.25f;
+    // Include both windings so the depth pass would occlude the background regardless of facing.
+    constexpr std::array<uint32_t, 12> mask_indices{0, 1, 2, 0, 2, 3, 2, 1, 0, 3, 2, 0};
+    mask.index_buffer = backend->create_static_buffer({.size = sizeof(mask_indices), .stride = sizeof(uint32_t),
+        .type = RESOURCE_TYPE_INDEX_BUFFER}, mask_indices.data());
+    mask.index_count = uint32_t(mask_indices.size());
+    REQUIRE(mask.index_buffer);
+    mask.material_snapshot = material({255, 255, 255, 0}, true);
+
+    std::array<RHITextureRef, 2> outputs;
+    std::array<RHIFenceRef, 2> fences;
+    auto pool = backend->create_command_pool({backend->get_queue({QUEUE_TYPE_GRAPHICS, 0})});
+    constexpr std::array colors{red, blue};
+    for (uint32_t slot = 0; slot < colors.size(); ++slot) {
+        left.material_snapshot = material(colors[slot]);
+        backend->get_immediate_command()->submit_pending();
+        RDGBuilder graph;
+        const auto depth = graph.create_texture("BindlessDepth").extent({64, 64, 1})
+            .format(FORMAT_D32_SFLOAT).allow_depth_stencil().finish();
+        render::GBufferOutputHandles targets{};
+        auto scene = pass.build_gbuffer(graph, {left, right, mask}, Mat4::Identity(), Mat4::Identity(),
+            depth, {64, 64}, true, targets);
+        REQUIRE(scene);
+        REQUIRE(graph.extract_texture(targets.albedo_ao, outputs[slot]));
+        REQUIRE(graph.compile());
+        REQUIRE(pass.prepare(*scene, graph, slot));
+        auto command = pool->create_command_list(true);
+        fences[slot] = backend->create_fence(true);
+        command->begin_command();
+        REQUIRE(graph.execute_compiled(command, slot));
+        command->end_command();
+        command->execute(fences[slot]);
+    }
+    for (uint32_t slot = 0; slot < colors.size(); ++slot) {
+        CAPTURE(slot);
+        fences[slot]->wait();
+        REQUIRE(outputs[slot]);
+        std::vector<uint8_t> pixels(64 * 64 * 4);
+        REQUIRE(backend->create_command_context(nullptr)->read_texture(outputs[slot], pixels.data(), pixels.size()));
+        const std::vector<Region> regions{{10, 26, 22, 38, colors[slot]}, {42, 26, 54, 38, green}};
+        CHECK(test_utils::image_matches(pixels, 64, [&](auto x, auto y) { return expected_pixel(regions, x, y); }));
+    }
+    CHECK_FALSE(backend->check_debug_messages("GPU GBuffer indexed material textures"));
+    test_utils::TestContext::reset();
+}
+
+TEST_CASE("GPU Hi-Z removes a covered draw and keeps partially visible geometry at odd extents", "[render][gpu_driven][dx12]") {
+    test_utils::TestContext::reset();
+    auto backend = EngineContext::rhi();
+    if (!backend->supports_direct_resource_indexing()) SKIP("Shader Model 6.6 and Resource Binding Tier 3 required");
+    backend->check_debug_messages();
+    render::GpuDrivenPass pass;
+    REQUIRE(pass.init());
+    REQUIRE(pass.supports_gbuffer());
+    REQUIRE(pass.supports_hi_z());
+
+    auto mesh = rectangle(false, 0, Vec4(1, 1, 1, 1), 1);
+    const auto attribute = [&](const auto& data) {
+        return backend->create_static_buffer({.size = sizeof(data), .stride = sizeof(data[0]),
+            .type = RESOURCE_TYPE_VERTEX_BUFFER}, data.data());
+    };
+    const std::array<Vec3, 4> normals{Vec3(0, 0, 1), Vec3(0, 0, 1), Vec3(0, 0, 1), Vec3(0, 0, 1)};
+    const std::array<Vec2, 4> uv{Vec2(0, 0), Vec2(1, 0), Vec2(1, 1), Vec2(0, 1)};
+    const std::array<Vec4, 4> tangents{Vec4(1, 0, 0, 1), Vec4(1, 0, 0, 1), Vec4(1, 0, 0, 1), Vec4(1, 0, 0, 1)};
+    mesh.normal_buffer = attribute(normals);
+    mesh.texcoord_buffer = attribute(uv);
+    mesh.tangent_buffer = attribute(tangents);
+    constexpr std::array<uint32_t, 12> indices{0, 1, 2, 0, 2, 3, 2, 1, 0, 3, 2, 0};
+    mesh.index_buffer = backend->create_static_buffer({.size = sizeof(indices), .stride = sizeof(uint32_t),
+        .type = RESOURCE_TYPE_INDEX_BUFFER}, indices.data());
+    mesh.index_count = uint32_t(indices.size());
+    REQUIRE((mesh.vertex_buffer && mesh.normal_buffer && mesh.texcoord_buffer && mesh.tangent_buffer && mesh.index_buffer));
+
+    const auto quad = [&](float x, float y, float depth, float scale, const Vec4& color, bool writes_prepass = false) {
+        auto instance = mesh;
+        auto material = std::make_shared<render::DrawMaterial>();
+        material->pass_mask = PASS_MASK_DEFERRED_PASS;
+        material->cull_mode = CULL_MODE_NONE;
+        material->use_for_depth_pass = writes_prepass;
+        material->pbr = render::GBufferMaterialData{.albedo = color, .roughness = 1.0f};
+        instance.material_snapshot = material;
+        instance.model_matrix.m[0][0] = instance.model_matrix.m[1][1] = scale;
+        instance.model_matrix.m[3][0] = x;
+        instance.model_matrix.m[3][1] = y;
+        instance.model_matrix.m[3][2] = depth;
+        instance.inv_model_matrix = instance.model_matrix.inverse();
+        return instance;
+    };
+    const std::vector<render::DrawBatch> candidates{
+        quad(-0.45f, 0, 0.25f, 2.0f, Vec4(1, 0, 0, 1), true),
+        quad(-0.45f, 0, 0.75f, 0.4f, Vec4(1, 1, 1, 1)),
+        quad(0, 0, 0.65f, 1.0f, Vec4(0, 0, 1, 1)),
+        quad(0.99f, -0.99f, 0.65f, 0.2f, Vec4(0, 1, 0, 1))
+    };
+    backend->get_immediate_command()->submit_pending();
+    auto pool = backend->create_command_pool({backend->get_queue({QUEUE_TYPE_GRAPHICS, 0})});
+    REQUIRE(pool);
+    constexpr Extent2D extent{65, 63};
+    std::array<std::vector<uint8_t>, 2> images;
+    for (uint32_t use_hi_z = 0; use_hi_z < images.size(); ++use_hi_z) {
+        CAPTURE(use_hi_z);
+        RDGBuilder graph;
+        const auto depth = graph.create_texture("HiZTestDepth").extent({extent.width, extent.height, 1})
+            .format(FORMAT_D32_SFLOAT).allow_depth_stencil().finish();
+        render::GBufferOutputHandles targets{};
+        auto scene = pass.build_gbuffer(graph, candidates, Mat4::Identity(), Mat4::Identity(), depth, extent, true, targets, use_hi_z != 0);
+        REQUIRE(scene);
+        RHITextureRef output;
+        REQUIRE(graph.extract_texture(targets.albedo_ao, output));
+
+        const auto counter = graph.get_buffer(use_hi_z ? "GpuOcclusionDrawCount" : "GpuDrawCount");
+        constexpr uint32_t count_bytes = 2 * sizeof(uint32_t); // Shared geometry, with and without a depth draw.
+        auto count_buffer = backend->create_buffer({.size = count_bytes, .memory_usage = MEMORY_USAGE_GPU_TO_CPU});
+        REQUIRE(count_buffer);
+        const auto count_readback = graph.create_buffer("HiZCountReadback").import(count_buffer, RESOURCE_STATE_TRANSFER_DST).finish();
+        graph.create_copy_pass("CopyHiZDrawCount").read_buffer(counter).write_buffer(count_readback)
+            .execute([counter, count_readback](RDGPassContext ctx) {
+                ctx.command->copy_buffer(ctx.builder->resolve(counter), 0, ctx.builder->resolve(count_readback), 0, count_bytes);
+            }).finish();
+        REQUIRE(graph.compile());
+        REQUIRE(pass.prepare(*scene, graph, use_hi_z));
+        auto command = pool->create_command_list(true);
+        auto fence = backend->create_fence(true);
+        REQUIRE((command && fence));
+        command->begin_command();
+        REQUIRE(graph.execute_compiled(command, use_hi_z));
+        command->end_command();
+        command->execute(fence);
+        fence->wait();
+
+        const auto* counts = static_cast<const uint32_t*>(count_buffer->map());
+        REQUIRE(counts);
+        const uint32_t total_draws = counts[0] + counts[1];
+        count_buffer->unmap();
+        CHECK(total_draws == candidates.size() - use_hi_z);
+        REQUIRE(output);
+        auto& pixels = images[use_hi_z];
+        pixels.resize(extent.width * extent.height * 4u);
+        REQUIRE(backend->create_command_context(nullptr)->read_texture(output, pixels.data(), pixels.size()));
+    }
+    const auto pixel = [&](uint32_t x, uint32_t y) {
+        Pixel result;
+        std::copy_n(images[0].data() + (y * extent.width + x) * 4, 4, result.data());
+        return result;
+    };
+    CHECK(pixel(18, 31) == red);
+    CHECK(pixel(35, 31) == blue);
+    CHECK(pixel(64, 62) == green);
+    CHECK(images[0] == images[1]);
+    CHECK_FALSE(backend->check_debug_messages("GPU Hi-Z depth and GBuffer output"));
+    test_utils::TestContext::reset();
+}
+
 TEST_CASE("GPU count controls indexed indirect draws with padded arguments", "[rhi][rdg][gpu_driven][dx12]") {
     test_utils::TestContext::reset();
     {

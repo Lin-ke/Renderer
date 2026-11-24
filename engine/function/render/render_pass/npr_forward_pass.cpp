@@ -555,7 +555,8 @@ void NPRForwardPass::execute_batches(RHICommandListRef cmd, const std::vector<Dr
 
 void NPRForwardPass::record_batches(RHICommandListRef cmd, const std::vector<DrawBatch>& batches, const Extent2D& extent,
                                     const NPRPerFrameData& frame_data, const RHIGraphicsPipelineRef& pipeline,
-                                    const RHITextureRef& depth_texture) {
+                                    const RHITextureRef& depth_texture, const RDGPassContext* context,
+                                    std::span<const MaterialViews> draw_views) {
     if (!initialized_ || !pipeline || !cmd) {
         ERR(LogNPRForwardPass, "Execute batches failed: initialized={}, pipeline={}, cmd={}", 
             initialized_, (pipeline != nullptr), (cmd != nullptr));
@@ -581,20 +582,21 @@ void NPRForwardPass::record_batches(RHICommandListRef cmd, const std::vector<Dra
     descriptor_set_->write_sampler(0, default_sampler_);
     descriptor_set_->write_sampler(1, clamp_sampler_);
     
-    // Bind depth texture for screen space rim light (slot 4)
-    if (depth_texture) {
-        descriptor_set_->write_texture(4, depth_texture);
-    } else {
-        auto* render_system = EngineContext::render_system();
-        RHITextureRef fallback_black = render_system ? render_system->get_fallback_black_texture() : nullptr;
-        WARN(LogNPRForwardPass, "Depth texture not available for NPR pass, using fallback black");
-        if (fallback_black) {
-            descriptor_set_->write_texture(4, fallback_black);
+    if (!context) {
+        // RDG prepares the depth descriptor before calling the pass.
+        if (depth_texture) {
+            descriptor_set_->write_texture(4, depth_texture);
+        } else {
+            auto* render_system = EngineContext::render_system();
+            RHITextureRef fallback_black = render_system ? render_system->get_fallback_black_texture() : nullptr;
+            WARN(LogNPRForwardPass, "Depth texture not available for NPR pass, using fallback black");
+            if (fallback_black) descriptor_set_->write_texture(4, fallback_black);
         }
     }
 
     // Draw all batches
-    for (const auto& batch : batches) {
+    for (size_t draw = 0; draw < batches.size(); ++draw) {
+        const auto& batch = batches[draw];
         // Update per-object buffer
         if (per_object_buffer_) {
             NPRPerObjectData object_data;
@@ -618,13 +620,22 @@ void NPRForwardPass::record_batches(RHICommandListRef cmd, const std::vector<Dra
             }
         }
 
-        auto* render_system = EngineContext::render_system();
-        const auto white = render_system ? render_system->get_fallback_white_texture() : nullptr;
-        const auto normal = render_system ? render_system->get_fallback_normal_texture() : nullptr;
-        const std::array fallbacks{white, normal, white, white};
-        for (uint32_t slot = 0; slot < fallbacks.size(); ++slot) {
-            const auto& texture = material.npr ? material.textures[slot] : fallbacks[slot];
-            descriptor_set_->write_texture(slot, texture ? texture : fallbacks[slot]);
+        if (context) {
+            const auto& views = draw_views[draw];
+            for (uint32_t slot = 0; slot < views.size(); ++slot)
+                descriptor_set_->update_descriptor({
+                    .binding = slot, .resource_type = RESOURCE_TYPE_TEXTURE,
+                    .texture_view = context->sampled_view(views[slot])
+                });
+        } else {
+            auto* render_system = EngineContext::render_system();
+            const auto white = render_system ? render_system->get_fallback_white_texture() : nullptr;
+            const auto normal = render_system ? render_system->get_fallback_normal_texture() : nullptr;
+            const std::array fallbacks{white, normal, white, white};
+            for (uint32_t slot = 0; slot < fallbacks.size(); ++slot) {
+                const auto& texture = material.npr ? material.textures[slot] : fallbacks[slot];
+                descriptor_set_->write_texture(slot, texture ? texture : fallbacks[slot]);
+            }
         }
 
         // Bind vertex buffers
@@ -683,19 +694,32 @@ void NPRForwardPass::build(RDGBuilder& builder, RDGTextureHandle color_target,
     
     rp_builder.read(0, 4, 0, depth_target, VIEW_TYPE_2D,
                     TextureSubresourceRange{TEXTURE_ASPECT_DEPTH, 0, 1, 0, 1});
-    if (render_system)
-        rp_builder.sample(render_system->get_fallback_white_texture()).sample(render_system->get_fallback_normal_texture());
-    for (const auto& batch : batches) {
+    RDGSampledViewHandle white, normal;
+    if (render_system) {
+        white = rp_builder.sample_view(render_system->get_fallback_white_texture());
+        normal = rp_builder.sample_view(render_system->get_fallback_normal_texture());
+    }
+    const MaterialViews fallbacks{white, normal, white, white};
+    auto draws = batches;
+    std::vector<MaterialViews> draw_views;
+    draw_views.reserve(draws.size());
+    for (auto& batch : draws) {
         rp_builder.vertex_read(batch.vertex_buffer).vertex_read(batch.normal_buffer ? batch.normal_buffer : default_normal_buffer_)
             .vertex_read(batch.tangent_buffer ? batch.tangent_buffer : default_tangent_buffer_)
             .vertex_read(batch.texcoord_buffer ? batch.texcoord_buffer : default_texcoord_buffer_).index_read(batch.index_buffer);
-        const auto fallback_material = !batch.material_snapshot && batch.material ? snapshot_material(*batch.material) : DrawMaterial{};
-        const auto& material = batch.material_snapshot ? *batch.material_snapshot : fallback_material;
-        if (material.npr) for (size_t slot = 0; slot < 4; ++slot) rp_builder.sample(material.textures[slot]);
+        if (!batch.material_snapshot && batch.material)
+            batch.material_snapshot = std::make_shared<DrawMaterial>(snapshot_material(*batch.material));
+        auto& views = draw_views.emplace_back(fallbacks);
+        if (batch.material_snapshot && batch.material_snapshot->npr) {
+            const auto& textures = batch.material_snapshot->textures;
+            for (size_t slot = 0; slot < views.size(); ++slot)
+                if (textures[slot]) views[slot] = rp_builder.sample_view(textures[slot]);
+        }
     }
     
-    rp_builder.execute([this, batches, depth_target, extent, frame_data = per_frame_data_, pipeline = pipeline_](RDGPassContext context) {
-        record_batches(context.command, batches, extent, frame_data, pipeline, context.builder->resolve(depth_target));
+    rp_builder.execute([this, draws = std::move(draws), draw_views = std::move(draw_views), extent,
+                        frame_data = per_frame_data_, pipeline = pipeline_](RDGPassContext context) {
+        record_batches(context.command, draws, extent, frame_data, pipeline, {}, &context, draw_views);
     })
     .finish();
 }

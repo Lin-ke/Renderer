@@ -2,13 +2,27 @@
 #include "engine/function/render/rhi/rhi_structs.h"
 #include <d3dcompiler.h>
 #include <d3d12shader.h>
+#include <dxcapi.h>
 #include <wrl/client.h>
+
+inline bool reflect_dxil(const std::vector<uint8_t>& code, ID3D12ShaderReflection** reflection) {
+    static const auto create = [] {
+        const auto dll = LoadLibraryExW(L"dxcompiler.dll", nullptr,
+            LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        return dll ? reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(dll, "DxcCreateInstance")) : nullptr;
+    }();
+    Microsoft::WRL::ComPtr<IDxcUtils> utils;
+    if (!create || FAILED(create(CLSID_DxcUtils, IID_PPV_ARGS(&utils)))) return false;
+    const DxcBuffer bytecode{code.data(), code.size(), 0};
+    return SUCCEEDED(utils->CreateReflection(&bytecode, IID_PPV_ARGS(reflection)));
+}
 
 inline ShaderReflectInfo reflect_dx_shader(const std::vector<uint8_t>& code, ShaderFrequency frequency) {
     ShaderReflectInfo info = {};
     info.frequency = frequency;
     Microsoft::WRL::ComPtr<ID3D12ShaderReflection> reflection;
-    if (FAILED(D3DReflect(code.data(), code.size(), IID_PPV_ARGS(&reflection)))) return info;
+    if (FAILED(D3DReflect(code.data(), code.size(), IID_PPV_ARGS(&reflection))) &&
+        !reflect_dxil(code, reflection.ReleaseAndGetAddressOf())) return info;
     D3D12_SHADER_DESC desc = {};
     reflection->GetDesc(&desc);
     for (uint32_t i = 0; i < desc.BoundResources; ++i) {

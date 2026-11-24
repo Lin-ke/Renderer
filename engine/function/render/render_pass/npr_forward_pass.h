@@ -121,9 +121,11 @@ public:
     PassType get_type() const override { return PassType::Forward; }
     
 private:
+    using MaterialViews = std::array<RDGSampledViewHandle, 4>;
     void record_batches(RHICommandListRef cmd, const std::vector<DrawBatch>& batches, const Extent2D& extent,
                         const NPRPerFrameData& frame_data, const RHIGraphicsPipelineRef& pipeline,
-                        const RHITextureRef& depth_texture);
+                        const RHITextureRef& depth_texture, const RDGPassContext* context = nullptr,
+                        std::span<const MaterialViews> draw_views = {});
     void create_shaders();
     void create_uniform_buffers();
     void create_pipeline();

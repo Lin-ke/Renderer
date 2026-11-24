@@ -3,6 +3,7 @@
 #include "engine/function/render/rhi/rhi_structs.h"
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <span>
 #include <vector>
@@ -35,12 +36,20 @@ private:
 
 // Basic Resources
 
+struct RHIAsyncComputeSubmission {
+    RHICommandContextRef graphics;
+    RHICommandContextRef compute;
+    RHICommandContextRef parallel_graphics;
+};
+
 class RHIQueue : public RHIResource {
 public:
     RHIQueue(const RHIQueueInfo& info) : RHIResource(RHI_QUEUE), info_(info) {}
 
     virtual void wait_idle() = 0;
     virtual bool submit(std::span<const RHICommandContextRef> contexts, RHIFenceRef fence) = 0;
+    virtual bool submit_async(std::span<const RHIAsyncComputeSubmission>, RHIFenceRef) { return false; }
+    QueueType type() const { return info_.type; }
 
 protected:
     RHIQueueInfo info_;
@@ -76,6 +85,7 @@ public:
     RHICommandPool(const RHICommandPoolInfo& info) : RHIResource(RHI_COMMAND_POOL), info_(info) {}
 
     virtual RHICommandListRef create_command_list(bool bypass = true);
+    const RHIQueueRef& queue() const { return info_.queue; }
 
     void return_to_pool(RHICommandContextRef command_context) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -122,6 +132,8 @@ public:
     inline const RHITextureViewInfo& get_info() const { return info_; }
 
 protected:
+    friend class RHIDescriptorSet;
+    virtual std::optional<uint32_t> register_indexed_srv() { return std::nullopt; }
     RHITextureViewInfo info_;
 };
 
@@ -237,6 +249,7 @@ public:
     RHIDescriptorSet& write_texture(uint32_t binding, RHITextureRef texture, ResourceType type = RESOURCE_TYPE_TEXTURE,
                                     uint32_t mip = 0, uint32_t index = 0);
     RHIDescriptorSet& write_sampler(uint32_t binding, RHISamplerRef sampler, uint32_t index = 0);
+    std::optional<uint32_t> index_texture(const RHITextureViewRef& view);
     RHIRootSignatureRef get_root_signature() const { return root_signature_; }
     uint32_t get_set() const { return set_; }
     const std::vector<RHIDescriptorUpdateInfo>& get_descriptors() const { return descriptors_; }

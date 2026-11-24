@@ -36,7 +36,14 @@ RHIRootSignatureInfo& RHIRootSignatureInfo::add_entry(const RHIRootSignatureInfo
 }
 
 RHIRootSignatureInfo& RHIRootSignatureInfo::add_entry_from_reflect(RHIShaderRef shader) {
-    if (shader) for (const auto& entry : shader->get_reflect_info().resources) add_entry(entry);
+    if (!shader) return *this;
+    for (const auto& entry : shader->get_reflect_info().resources) {
+        if (entry.type == RESOURCE_TYPE_UNIFORM_BUFFER && std::ranges::any_of(push_constants, [&](const auto& constant) {
+            return constant.set == entry.set && constant.binding == entry.binding &&
+                (constant.frequency & entry.frequency) == entry.frequency;
+        })) continue;
+        add_entry(entry);
+    }
     return *this;
 }
 
@@ -88,6 +95,11 @@ RHIDescriptorSet& RHIDescriptorSet::update_descriptor(const RHIDescriptorUpdateI
 RHIDescriptorSet& RHIDescriptorSet::write_buffer(uint32_t binding, RHIBufferRef buffer, ResourceType type, uint64_t offset, uint64_t range, uint32_t index) {
     return update_descriptor({.binding = binding, .index = index, .resource_type = type,
                               .buffer = buffer, .buffer_offset = offset, .buffer_range = range});
+}
+
+std::optional<uint32_t> RHIDescriptorSet::index_texture(const RHITextureViewRef& view) {
+    if (!root_signature_ || !root_signature_->get_info().directly_indexed_resources || !view) return std::nullopt;
+    return view->register_indexed_srv();
 }
 
 RHIDescriptorSet& RHIDescriptorSet::write_texture(uint32_t binding, RHITextureRef texture, ResourceType type, uint32_t mip, uint32_t index) {

@@ -251,8 +251,17 @@ DX12TextureView::DX12TextureView(const RHITextureViewInfo& info, std::shared_ptr
 }
 DX12TextureView::~DX12TextureView() { destroy(); }
 void DX12TextureView::destroy() {
-    if (auto backend = backend_.lock()) backend->free_imgui_srv_index(imgui_srv_index_);
+    if (auto backend = backend_.lock()) {
+        backend->free_imgui_srv_index(imgui_srv_index_);
+        backend->free_indexed_srv(indexed_srv_);
+    }
+    indexed_srv_ = UINT32_MAX;
     imgui_srv_index_ = UINT32_MAX; imgui_gpu_handle_ = {};
+}
+
+std::optional<uint32_t> DX12TextureView::register_indexed_srv() {
+    if (auto backend = backend_.lock()) return backend->register_indexed_srv(*this);
+    return std::nullopt;
 }
 void* DX12TextureView::raw_handle() {
     auto backend = backend_.lock();

@@ -212,6 +212,8 @@ void RenderSystem::init_base_resource() {
 	}
 
 	pool_ = backend_->create_command_pool({ queue_ });
+    if (auto compute_queue = backend_->get_queue({QUEUE_TYPE_COMPUTE, 0}))
+        compute_pool_ = backend_->create_command_pool({std::move(compute_queue)});
 	recording_workers_ = std::make_unique<ThreadPool>(per_frame_common_resources_.front().commands.size() - 1);
     for (auto& batch : recorded_batches_) batch = std::make_shared<RHICommandList>(CommandListInfo{});
 
@@ -317,6 +319,8 @@ void RenderSystem::init_passes() {
         ERR(LogRenderSystem, "GPU Driven pass initialization failed");
         gpu_driven_pass_.reset();
     }
+    gpu_cluster_pass_ = std::make_shared<render::GpuClusterPass>();
+    if (!gpu_cluster_pass_->init(back_buffer_info_.format, get_depth_format())) gpu_cluster_pass_.reset();
 
 	if (editor_ui_pass_->is_ready()) {
 		INFO(LogRenderSystem, "EditorUIPass initialized successfully");
@@ -357,6 +361,12 @@ std::shared_ptr<ImDrawData> RenderSystem::build_editor_ui(Scene* scene, CameraCo
 	ImGui::Checkbox("PBR Pass", &enable_pbr_pass_);
 	ImGui::Checkbox("NPR Pass", &enable_npr_pass_);
     ImGui::Checkbox("GPU Driven (solid color)", &enable_gpu_driven_);
+    if (gpu_driven_pass_ && gpu_driven_pass_->supports_gbuffer()) {
+        ImGui::Checkbox("GPU Driven (PBR GBuffer)", &enable_gpu_driven_gbuffer_);
+    }
+    if (gpu_cluster_pass_) ImGui::Checkbox("Hybrid raster (cluster colors)", &enable_gpu_clusters_);
+    if (enable_gpu_clusters_ || (enable_gpu_driven_gbuffer_ && enable_depth_prepass_ && gpu_driven_pass_ && gpu_driven_pass_->supports_hi_z()))
+        ImGui::Checkbox("Hi-Z occlusion culling", &enable_gpu_hi_z_);
     if (enable_gpu_driven_) ImGui::Checkbox("Object ID colors", &gpu_driven_debug_colors_);
 	ImGui::Checkbox("Skybox Pass", &enable_skybox_pass_);
 	ImGui::Checkbox("Depth Visualize", &enable_depth_visualize_);
@@ -494,6 +504,12 @@ RenderPacket RenderSystem::make_render_packet(Scene* scene, CameraComponent* cam
     packet.pbr = enable_pbr_pass_;
     packet.npr = enable_npr_pass_;
     packet.gpu_driven = enable_gpu_driven_;
+    packet.gpu_driven_gbuffer = enable_gpu_driven_gbuffer_;
+    packet.gpu_hi_z = enable_gpu_hi_z_;
+    packet.gpu_clusters = enable_gpu_clusters_ && supports_cluster_raster();
+    packet.gpu_cluster_shared_visibility = enable_gpu_cluster_shared_visibility_ && supports_cluster_shared_visibility();
+    packet.cluster_raster_options = cluster_raster_options_;
+    packet.gpu_cluster_async = enable_gpu_cluster_async_ && supports_async_compute() && !packet.gpu_cluster_shared_visibility;
     packet.gpu_driven_debug_colors = gpu_driven_debug_colors_;
     packet.wireframe = wireframe_mode_;
     packet.visualize_depth = show_ui_ && enable_depth_visualize_;
@@ -501,7 +517,7 @@ RenderPacket RenderSystem::make_render_packet(Scene* scene, CameraComponent* cam
     packet.bloom = bloom_settings_;
 
     if (mesh_manager_) {
-        mesh_manager_->collect_draw_batches(scene, packet.instances);
+        mesh_manager_->collect_draw_batches(scene, packet.instances, nullptr, packet.gpu_clusters);
         std::unordered_map<const Material*, std::shared_ptr<const render::DrawMaterial>> materials;
         for (auto& instance : packet.instances) {
             if (!instance.material) continue;
@@ -584,8 +600,27 @@ std::optional<RenderSystem::CompiledFrame> RenderSystem::build_frame(const Rende
         })
         .finish();
 
+    std::shared_ptr<render::GpuClusterFrame> cluster_scene;
+    if (packet.gpu_clusters && packet.camera && gpu_cluster_pass_) {
+        cluster_scene = gpu_cluster_pass_->build(rdg, packet.instances, packet.camera->view * packet.camera->projection,
+            color, depth, extent, packet.gpu_hi_z, packet.gpu_cluster_async, packet.gpu_cluster_shared_visibility,
+            packet.cluster_raster_options, packet.frame_id);
+    }
     std::shared_ptr<render::GpuSceneFrame> gpu_scene;
-    if (packet.gpu_driven && packet.camera) {
+    render::GBufferOutputHandles gpu_gbuffer{};
+    if (!cluster_scene && packet.gpu_driven_gbuffer && packet.pbr && packet.camera && !packet.wireframe && gpu_driven_pass_) {
+        const auto& camera = *packet.camera;
+        gpu_scene = gpu_driven_pass_->build_gbuffer(rdg, packet.instances, camera.view, camera.projection,
+            depth, extent, packet.depth_prepass, gpu_gbuffer, packet.gpu_hi_z);
+    }
+    if (cluster_scene) {
+        if (custom_rdg_build_func_) custom_rdg_build_func_(rdg, packet);
+    } else if (gpu_scene) {
+        const auto& camera = *packet.camera;
+        if (custom_rdg_build_func_) custom_rdg_build_func_(rdg, packet);
+        mesh_manager_->build_deferred_lighting(rdg, color, gpu_gbuffer, camera, packet.lights);
+        if (!packet.skyboxes.empty()) skybox_pass_->build(rdg, color, depth, camera.view, camera.projection, packet.skyboxes);
+    } else if (packet.gpu_driven && packet.camera) {
         if (!gpu_driven_pass_) return std::nullopt;
         gpu_scene = gpu_driven_pass_->build(rdg, packet.instances, packet.camera->view * packet.camera->projection,
             color, depth, extent, packet.gpu_driven_debug_colors);
@@ -631,8 +666,8 @@ std::optional<RenderSystem::CompiledFrame> RenderSystem::build_frame(const Rende
     if (!rdg.compile()) return std::nullopt;
     if (packet.visualize_graph) capture_rdg_info(rdg);
     return CompiledFrame{std::move(graph), back_buffer,
-        packet.frame_id, gpu_scene ? 0 : mesh_manager_->get_current_batches().size(), packet.profile_operation_id, packet.profile_generation,
-        0, std::move(gpu_scene)};
+        packet.frame_id, (gpu_scene || cluster_scene) ? 0 : mesh_manager_->get_current_batches().size(), packet.profile_operation_id, packet.profile_generation,
+        0, std::move(gpu_scene), std::move(cluster_scene)};
 }
 
 void RenderSystem::capture_rdg_info(RDGBuilder &builder) {
@@ -789,6 +824,10 @@ bool RenderSystem::execute_frame(CompiledFrame frame) {
         resource.fence->wait();
     }
     collect_completed_frames();
+    if (frame.cluster_scene && !gpu_cluster_pass_->prepare(*frame.cluster_scene, *frame.graph, frame_slot)) {
+        ERR(LogRenderSystem, "Failed to prepare Cluster Scene for frame {}", frame.frame_id);
+        return false;
+    }
     if (auto immediate = backend_->get_immediate_command()) immediate->submit_pending();
     if (frame.gpu_scene && !gpu_driven_pass_->prepare(*frame.gpu_scene, *frame.graph, frame_slot)) {
         ERR(LogRenderSystem, "Failed to prepare GPU Scene for frame {}", frame.frame_id);
@@ -800,41 +839,28 @@ bool RenderSystem::execute_frame(CompiledFrame frame) {
         return false;
     }
 
-    const auto pass_count = frame.graph->get_execution_passes().size();
-    const size_t batch_count = std::clamp(pass_count, size_t{1}, resource.commands.size());
-    const std::span batches(recorded_batches_.data(), batch_count);
-    {
-        PROFILE_SCOPE("RenderSystem_SceneRender");
-        if (!frame.graph->prepare_pipeline(frame_slot, [&](uint32_t index) {
-            return batches[std::min(size_t(index) * batch_count / std::max(pass_count, size_t{1}), batch_count - 1)];
-        })) {
-            for (const auto& batch : batches) batch->reset();
-            return false;
+    if (compute_pool_ && frame.graph->has_async_compute()) {
+        if (!submit_async_frame(*frame.graph, frame_slot)) return false;
+    } else {
+        const auto pass_count = frame.graph->get_execution_passes().size();
+        const size_t batch_count = std::clamp(pass_count, size_t{1}, resource.commands.size());
+        const std::span batches(recorded_batches_.data(), batch_count);
+        {
+            PROFILE_SCOPE("RenderSystem_SceneRender");
+            if (!frame.graph->prepare_pipeline(frame_slot, [&](uint32_t index) {
+                return batches[std::min(size_t(index) * batch_count / std::max(pass_count, size_t{1}), batch_count - 1)];
+            })) {
+                for (const auto& batch : batches) batch->reset();
+                return false;
+            }
         }
-    }
-
-    const std::span contexts(resource.commands.data(), batch_count);
-    for (const auto& context : contexts) context->begin_command();
-    contexts.front()->gpu_timestamp_begin_frame();
-    {
-        PROFILE_SCOPE("RenderSystem_RecordBatches");
-        auto record = [&](size_t index) {
-            PROFILE_SCOPE("RDGRecordBatch");
-            batches[index]->replay(contexts[index]);
-        };
-        std::vector<std::future<void>> recordings;
-        for (size_t index = 1; index < batch_count; ++index)
-            recordings.push_back(recording_workers_->enqueue(record, index));
-        record(0);
-        for (auto& recording : recordings) recording.wait();
-    }
-    contexts.back()->gpu_timestamp_end_frame();
-    for (const auto& context : contexts) context->end_command();
-    {
+        const std::span contexts(resource.commands.data(), batch_count);
+        replay_command_batches(batches, contexts);
         PROFILE_SCOPE("RenderSystem_Submit");
         if (!queue_->submit(contexts, resource.fence)) return false;
     }
 
+    if (frame.cluster_scene) gpu_cluster_pass_->publish_history(*frame.cluster_scene);
     last_rendered_texture_ = std::move(back_buffer);
     {
         PROFILE_SCOPE("RenderSystem_Present");
@@ -850,6 +876,65 @@ bool RenderSystem::execute_frame(CompiledFrame frame) {
         resource.fence, frame.profile_generation});
     collect_completed_frames();
     return true;
+}
+
+void RenderSystem::replay_command_batches(std::span<const RHICommandListRef> batches, std::span<const RHICommandContextRef> contexts) {
+    for (const auto& context : contexts) context->begin_command();
+    contexts.front()->gpu_timestamp_begin_frame();
+    {
+        PROFILE_SCOPE("RenderSystem_RecordBatches");
+        auto record = [&](size_t index) {
+            PROFILE_SCOPE("RDGRecordBatch");
+            batches[index]->replay(contexts[index]);
+        };
+        std::vector<std::future<void>> recordings;
+        for (size_t index = 1; index < batches.size(); ++index)
+            recordings.push_back(recording_workers_->enqueue(record, index));
+        record(0);
+        for (auto& recording : recordings) recording.wait();
+    }
+    contexts.back()->gpu_timestamp_end_frame();
+    for (const auto& context : contexts) context->end_command();
+}
+
+bool RenderSystem::submit_async_frame(RDGBuilder& graph, uint32_t frame_slot) {
+    std::vector<RDGQueueCommands> steps;
+    {
+        PROFILE_SCOPE("RenderSystem_SceneRender");
+        if (!graph.record_async_pipeline(frame_slot, steps)) return false;
+    }
+    auto& frame = per_frame_common_resources_[frame_slot];
+    std::vector<RHIAsyncComputeSubmission> submissions;
+    std::vector<RHICommandListRef> batches;
+    std::vector<RHICommandContextRef> contexts;
+    submissions.reserve(steps.size());
+    batches.reserve(steps.size() * 3);
+    contexts.reserve(steps.size() * 3);
+    size_t next_graphics = 0, next_compute = 0;
+    const auto bind = [&](const RHICommandListRef& list, RHICommandContextRef& context, bool compute) {
+        if (!list) return true;
+        auto& available = compute ? frame.async_compute_commands : frame.async_graphics_commands;
+        auto& next = compute ? next_compute : next_graphics;
+        if (next == available.size()) {
+            auto created = backend_->create_command_context(compute ? compute_pool_ : pool_);
+            if (!created) return false;
+            created->set_explicit_barriers(true);
+            created->set_gpu_profiler(gpu_profiler_.get());
+            available.push_back(std::move(created));
+        }
+        context = available[next++];
+        batches.push_back(list);
+        contexts.push_back(context);
+        return true;
+    };
+    for (const auto& step : steps) {
+        auto& submission = submissions.emplace_back();
+        if (!bind(step.graphics, submission.graphics, false) || !bind(step.compute, submission.compute, true) ||
+            !bind(step.parallel_graphics, submission.parallel_graphics, false)) return false;
+    }
+    replay_command_batches(batches, contexts);
+    PROFILE_SCOPE("RenderSystem_Submit");
+    return queue_->submit_async(submissions, frame.fence);
 }
 
 void RenderSystem::collect_completed_frames() {
@@ -936,6 +1021,13 @@ void RenderSystem::cleanup_for_test() {
     last_rendered_texture_.reset();
     bloom_settings_ = {};
     enable_gpu_driven_ = false;
+    enable_gpu_driven_gbuffer_ = false;
+    enable_gpu_hi_z_ = false;
+    enable_gpu_clusters_ = false;
+    enable_gpu_cluster_async_ = false;
+    enable_gpu_cluster_shared_visibility_ = false;
+    cluster_raster_options_ = {};
+    if (gpu_cluster_pass_) gpu_cluster_pass_->clear_geometry();
     gpu_driven_debug_colors_ = true;
 	// WARN(LogRenderSystem, "cleanup_for_test() called, backend_={}", (void*)backend_.get());
 	
@@ -996,6 +1088,7 @@ void RenderSystem::destroy() {
 	// Clear passes
     bloom_pass_.reset();
     gpu_driven_pass_.reset();
+    gpu_cluster_pass_.reset();
 	editor_ui_pass_.reset();
 	skybox_pass_.reset();
 	depth_prepass_.reset();
@@ -1003,6 +1096,8 @@ void RenderSystem::destroy() {
 	// Clear per-frame resources
 	for (auto &resource : per_frame_common_resources_) {
 		for (auto& command : resource.commands) command.reset();
+        resource.async_graphics_commands.clear();
+        resource.async_compute_commands.clear();
 		resource.start_semaphore.reset();
 		resource.finish_semaphore.reset();
 		resource.fence.reset();
@@ -1017,6 +1112,7 @@ void RenderSystem::destroy() {
 	recording_workers_.reset();
     recorded_batches_.fill(nullptr);
 	pool_.reset();
+    compute_pool_.reset();
 	swapchain_.reset();
 	queue_.reset();
 	surface_.reset();

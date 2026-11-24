@@ -43,9 +43,6 @@ private:
     static constexpr uint32_t kFramesInFlight = 3; 
     std::vector<RHIBufferRef> per_frame_buffers_;
     
-    // For per-object, we currently use a single buffer per frame (sub-optimal)
-    RHIBufferRef per_object_buffer_;
-
     struct PerFrameData {
         Mat4 view;
         Mat4 proj;
@@ -56,11 +53,6 @@ private:
         Vec3 light_color;
         float light_intensity;
     } per_frame_data_;
-
-    struct PerObjectData {
-        Mat4 model;
-        Mat4 inv_model;
-    };
 
     bool initialized_ = false;
 };

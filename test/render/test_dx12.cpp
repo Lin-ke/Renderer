@@ -246,6 +246,92 @@ TEST_CASE("DX12 constant buffer and descriptor snapshots survive deferred draws"
     test_utils::TestContext::reset();
 }
 
+TEST_CASE("DX12 RDG preserves descriptors and root constants across compatible pipelines", "[rhi][dx12][rdg]") {
+    test_utils::TestContext::reset();
+    auto backend = EngineContext::rhi();
+    backend->check_debug_messages();
+    auto vertex = make_shader(fullscreen_vertex, SHADER_FREQUENCY_VERTEX, "vs_5_0");
+    auto fragment = make_shader(R"(
+        cbuffer Frame : register(b0) { float4 color; };
+        cbuffer Draw : register(b1) { float4 tint; };
+        float4 main() : SV_Target { return color + tint; }
+    )", SHADER_FREQUENCY_FRAGMENT, "ps_5_0");
+    REQUIRE(vertex);
+    REQUIRE(fragment);
+    RHIRootSignatureInfo layout;
+    layout.add_push_constant({.size = 16, .frequency = SHADER_FREQUENCY_FRAGMENT, .binding = 1});
+    layout.add_entry_from_reflect(fragment);
+    auto root = backend->create_root_signature(layout);
+    REQUIRE(root);
+    auto first_pipeline = make_pipeline(vertex, fragment, root);
+    auto next_pipeline = make_pipeline(vertex, fragment, root);
+    REQUIRE(first_pipeline);
+    REQUIRE(next_pipeline);
+    auto set = root->create_descriptor_set(0);
+    auto buffer = backend->create_buffer({
+        .size = 16, .memory_usage = MEMORY_USAGE_CPU_TO_GPU, .type = RESOURCE_TYPE_UNIFORM_BUFFER
+    });
+    REQUIRE(set);
+    REQUIRE(buffer);
+
+    RDGBuilder graph;
+    auto target = graph.create_texture("BindingReuse").extent({12, 4, 1})
+        .format(FORMAT_R8G8B8A8_UNORM).allow_render_target().finish();
+    RHITextureRef output;
+    REQUIRE(graph.extract_texture(target, output));
+    graph.create_render_pass("DrawWithReusedBindings")
+        .color(0, target, ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE)
+        .execute([&](RDGPassContext context) {
+            auto& command = *context.command;
+            auto bind_color = [&](std::array<float, 4> color) {
+                auto* mapped = buffer->map();
+                REQUIRE(mapped);
+                memcpy(mapped, color.data(), sizeof(color));
+                buffer->unmap();
+                set->write_buffer(0, buffer);
+                command.bind_descriptor_set(set);
+            };
+            command.set_viewport({0, 0}, {12, 4});
+            command.set_graphics_pipeline(first_pipeline);
+            bind_color({1.f, 0.f, 0.f, 1.f});
+            float tint[4] = {};
+            command.push_constants(tint, sizeof(tint), SHADER_FREQUENCY_FRAGMENT);
+            command.set_scissor({0, 0}, {4, 4});
+            command.draw(3);
+
+            command.set_graphics_pipeline(next_pipeline);
+            tint[2] = 1.f;
+            command.push_constants(tint, sizeof(tint), SHADER_FREQUENCY_FRAGMENT);
+            command.set_scissor({4, 0}, {8, 4});
+            command.draw(3);
+
+            bind_color({0.f, 1.f, 0.f, 1.f});
+            command.set_scissor({8, 0}, {12, 4});
+            command.draw(3);
+        }).finish();
+    REQUIRE(graph.compile());
+    auto recorded = std::make_shared<RHICommandList>(CommandListInfo{});
+    REQUIRE(graph.prepare_pipeline(0, [&](uint32_t) { return recorded; }));
+    auto native = backend->create_command_context(nullptr);
+    REQUIRE(native);
+    native->set_explicit_barriers(true);
+    native->begin_command();
+    recorded->replay(native);
+    native->end_command();
+    native->execute(nullptr, nullptr, nullptr);
+
+    std::vector<uint8_t> pixels(12 * 4 * 4);
+    REQUIRE(output);
+    REQUIRE(backend->create_command_context(nullptr)->read_texture(output, pixels.data(), uint32_t(pixels.size())));
+    CHECK(test_utils::image_matches(pixels, 12, [](auto x, auto) {
+        if (x < 4) return std::array<uint8_t, 4>{255, 0, 0, 255};
+        if (x < 8) return std::array<uint8_t, 4>{255, 0, 255, 255};
+        return std::array<uint8_t, 4>{0, 255, 255, 255};
+    }));
+    CHECK_FALSE(backend->check_debug_messages("RDG binding reuse"));
+    test_utils::TestContext::reset();
+}
+
 TEST_CASE("DX12 packed texture uploads preserve odd row pitches and mip layers", "[rhi][dx12]") {
     test_utils::TestContext::reset();
     auto backend = EngineContext::rhi(); backend->check_debug_messages();

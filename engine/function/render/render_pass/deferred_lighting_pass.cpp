@@ -321,9 +321,14 @@ void DeferredLightingPass::build(RDGBuilder& builder, RDGTextureHandle color_tar
     auto albedo_node = builder.get_blackboard().texture("GBuffer_AlbedoAO");
     auto normal_node = builder.get_blackboard().texture("GBuffer_NormalRoughness");
     auto material_node = builder.get_blackboard().texture("GBuffer_Material");
-    auto position_node = builder.get_blackboard().texture("GBuffer_Position");
+    RDGTextureNodeRef depth_node = nullptr;
+    if (auto* gbuffer_pass = builder.get_blackboard().pass("GBuffer_Pass")) {
+        gbuffer_pass->for_each_texture([&](RDGTextureEdgeRef edge, RDGTextureNodeRef node) {
+            if (edge->as_depth_stencil) depth_node = node;
+        });
+    }
     
-    if (!albedo_node || !normal_node || !material_node || !position_node) {
+    if (!albedo_node || !normal_node || !material_node || !depth_node) {
         ERR(LogDeferredLighting, "Failed to get GBuffer textures from blackboard");
         return;
     }
@@ -333,7 +338,7 @@ void DeferredLightingPass::build(RDGBuilder& builder, RDGTextureHandle color_tar
         albedo_node->get_handle(),
         normal_node->get_handle(),
         material_node->get_handle(),
-        position_node->get_handle()
+        depth_node->get_handle()
     };
     build(builder, color_target, gbuffer);
 }
@@ -359,7 +364,7 @@ void DeferredLightingPass::build(RDGBuilder& builder, RDGTextureHandle color_tar
         .read(0, 0, 0, gbuffer.albedo_ao)
         .read(0, 1, 0, gbuffer.normal_roughness)
         .read(0, 2, 0, gbuffer.material_emission)
-        .read(0, 3, 0, gbuffer.position_depth);
+        .read(0, 3, 0, gbuffer.depth, VIEW_TYPE_2D, {TEXTURE_ASPECT_DEPTH, 0, 1, 0, 1});
     
 
     rp_builder.execute([this, extent, frame_data = per_frame_data_, lights = lights_data_](RDGPassContext context) {
