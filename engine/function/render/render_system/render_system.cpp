@@ -365,6 +365,8 @@ std::shared_ptr<ImDrawData> RenderSystem::build_editor_ui(Scene* scene, CameraCo
         ImGui::Checkbox("GPU Driven (PBR GBuffer)", &enable_gpu_driven_gbuffer_);
     }
     if (gpu_cluster_pass_) ImGui::Checkbox("Hybrid raster (cluster colors)", &enable_gpu_clusters_);
+    if (enable_gpu_clusters_) ImGui::DragFloat("Cluster LOD error (px)", &cluster_raster_options_.lod_pixel_error,
+        0.05f, 0.0f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
     if (enable_gpu_clusters_ || (enable_gpu_driven_gbuffer_ && enable_depth_prepass_ && gpu_driven_pass_ && gpu_driven_pass_->supports_hi_z()))
         ImGui::Checkbox("Hi-Z occlusion culling", &enable_gpu_hi_z_);
     if (enable_gpu_driven_) ImGui::Checkbox("Object ID colors", &gpu_driven_debug_colors_);
@@ -507,9 +509,7 @@ RenderPacket RenderSystem::make_render_packet(Scene* scene, CameraComponent* cam
     packet.gpu_driven_gbuffer = enable_gpu_driven_gbuffer_;
     packet.gpu_hi_z = enable_gpu_hi_z_;
     packet.gpu_clusters = enable_gpu_clusters_ && supports_cluster_raster();
-    packet.gpu_cluster_shared_visibility = enable_gpu_cluster_shared_visibility_ && supports_cluster_shared_visibility();
     packet.cluster_raster_options = cluster_raster_options_;
-    packet.gpu_cluster_async = enable_gpu_cluster_async_ && supports_async_compute() && !packet.gpu_cluster_shared_visibility;
     packet.gpu_driven_debug_colors = gpu_driven_debug_colors_;
     packet.wireframe = wireframe_mode_;
     packet.visualize_depth = show_ui_ && enable_depth_visualize_;
@@ -603,8 +603,7 @@ std::optional<RenderSystem::CompiledFrame> RenderSystem::build_frame(const Rende
     std::shared_ptr<render::GpuClusterFrame> cluster_scene;
     if (packet.gpu_clusters && packet.camera && gpu_cluster_pass_) {
         cluster_scene = gpu_cluster_pass_->build(rdg, packet.instances, packet.camera->view * packet.camera->projection,
-            color, depth, extent, packet.gpu_hi_z, packet.gpu_cluster_async, packet.gpu_cluster_shared_visibility,
-            packet.cluster_raster_options, packet.frame_id);
+            color, depth, extent, packet.cluster_raster_options, packet.frame_id);
     }
     std::shared_ptr<render::GpuSceneFrame> gpu_scene;
     render::GBufferOutputHandles gpu_gbuffer{};
@@ -1024,8 +1023,6 @@ void RenderSystem::cleanup_for_test() {
     enable_gpu_driven_gbuffer_ = false;
     enable_gpu_hi_z_ = false;
     enable_gpu_clusters_ = false;
-    enable_gpu_cluster_async_ = false;
-    enable_gpu_cluster_shared_visibility_ = false;
     cluster_raster_options_ = {};
     if (gpu_cluster_pass_) gpu_cluster_pass_->clear_geometry();
     gpu_driven_debug_colors_ = true;

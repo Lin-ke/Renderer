@@ -72,7 +72,7 @@ target("sun_temple")
     set_kind("binary")
     set_languages("c++20")
     set_rundir("$(projectdir)")
-    add_files("samples/sun_temple/main.cpp", "samples/sun_temple/raster_probe.cpp")
+    add_files("samples/sun_temple/main.cpp")
     add_deps("engine")
 
 -- xmake require --info gflags

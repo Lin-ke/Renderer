@@ -178,4 +178,6 @@ asset->is_initialized();
 
 Legacy binary math-vector arrays load through a buffered reader and `from_chars` numeric conversion. New binary Mesh files mark their raw vertex layout before the first array. JSON continues to use compact text vectors.
 
+The asset pack cooker writes static Mesh cluster data in the same binary mesh record. When LOD simplification produces a hierarchy, the record adds a versioned section with cluster tables and selection errors. The base cluster table and all cooked levels reference the same position array. Older records continue to load their original geometry.
+
 The Sun Temple loading optimization, compatibility checks and measured results are recorded in [load_optimization](../doc/optimization/load_optimization/README.md).

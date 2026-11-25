@@ -22,15 +22,13 @@ CPU/GPU 时间线支持鼠标滚轮以指针位置为中心缩放、拖动或 Sh
 
 `--profile-probes` 额外细测第 30 帧的 TextureView 创建、Descriptor 快照和绑定刷新，默认运行 40 帧。GPU Pipeline Statistics 随普通 Profile 自动逐帧采集，不依赖此开关或帧数达到 30。加载阶段会记录依赖扫描、资源读取/反序列化、等待及初始化。细测带来额外采集开销，稳态比较应排除第 30 帧。长帧采样应关闭 `--profile-probes`，逐绘制事件可能提前用尽 CPU 事件缓冲区；始终检查 `dropped_cpu_events`。加载调查见 [sun_temple_profile_investigation.md](sun_temple_profile_investigation.md)，后续 GPU 调查见 [GPU Profile 记录](../doc/optimization/gpu_profile/README.md)。
 
-### Cluster 软光栅对照
+### Cluster 光栅采集
 
 ```powershell
-xmake run sun_temple game/assets/sun_temple/source --raster-probe --frames 330 --profile-output build/test-results/gpu-cluster/raster-probe.json
+xmake run sun_temple game/assets/sun_temple/source --clusters --benchmark --frames 150 --capture-visibility build/test-results/gpu-cluster/visibility.bin --profile-output build/test-results/gpu-cluster/profile.json
 ```
 
-`--raster-probe` 固定相机，复用原有 Seed 流程、追加式硬件列表、直接软光栅 Dispatch 和单 Graphics Queue，以维持软光栅负载对照。首帧单独读回第二遍软光栅的三角形计数、包围盒样本数和逐像素命中直方图。之后每帧轮换一项 GPU 计时，包含完整软光栅、覆盖和深度计算加每组校验值，以及均匀地址、热点地址和场景地址的原子更新。统计时排除前 30 帧。
-
-原子压测都发出与场景第二遍软光栅命中数相等的 64 位原子更新，并使用同一个 Shader。均匀地址和场景地址各测两种顺序，共用相同地址表内容，一种保留空间顺序，另一种按固定随机种子打乱。场景重放保留各像素命中频率。计时包含读取地址表。完整软光栅对照使用清空的临时 Visibility Buffer，两种 Shader 对照都复用第二遍软光栅的几何和分流结果。
+稳态统计排除前 30 帧。报告记录 Main 分桶、Post 复查和列表生成、两阶段软硬光栅及 Pipeline Statistics。对比这些 Pass 时固定视角、分辨率、LOD 误差和软光栅阈值。固定相机的 Post 光栅可能为空，可用相机移动场景验证补画和负载变化。
 
 Sun Temple 的 `StartupToFirstFrame` 从引擎初始化开始计到首帧 GPU 完成且 Present 返回，包含 `EngineInit`、`AssetIndex` 和 `LoadScene`。`FirstFrameReady` 从场景加载开始计到同一个首帧里程碑。首帧只等待一次，后续帧保持异步。`LoadScene` 是加载调用的墙钟时间，可能包含同步上传。其后显式 flush 剩余上传，再采集 `SceneLoaded`。比较端到端时间时直接使用 `StartupToFirstFrame`。
 

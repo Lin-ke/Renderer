@@ -34,6 +34,17 @@ std::shared_ptr<const render::MeshClusterGeometry> Mesh::prepare_cluster_geometr
     return cluster_geometry_;
 }
 
+void Mesh::bake_cluster_geometry() {
+    std::scoped_lock lock(cluster_mutex_);
+    if (!cluster_geometry_ && bone_index_.empty()) cluster_geometry_ = render::build_mesh_clusters(position_, index_);
+    if (!cluster_geometry_ || cluster_geometry_->cluster_lod) return;
+    auto lod = render::build_mesh_cluster_lod(*cluster_geometry_);
+    if (!lod) return;
+    auto baked = std::make_shared<render::MeshClusterGeometry>(*cluster_geometry_);
+    baked->cluster_lod = std::move(lod);
+    cluster_geometry_ = std::move(baked);
+}
+
 void Mesh::reverse_triangle_winding(std::vector<uint32_t>& indices) {
     for (size_t last = 2; last < indices.size(); last += 3) {
         std::swap(indices[last - 2], indices[last]);

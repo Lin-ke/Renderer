@@ -377,7 +377,7 @@ bool AssetManager::cook_game_pack(const std::string& root_path, const fs::path& 
         const auto start = output.tellp();
         if (!json && file.asset->get_asset_type() == AssetType::Mesh) {
             try {
-                if (auto mesh = std::dynamic_pointer_cast<Mesh>(file.asset)) mesh->prepare_cluster_geometry();
+                if (auto mesh = std::dynamic_pointer_cast<Mesh>(file.asset)) mesh->bake_cluster_geometry();
                 cereal::BinaryOutputArchive archive(output);
                 file.serialize(archive);
             } catch (const std::exception& error) {

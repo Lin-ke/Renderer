@@ -22,37 +22,23 @@ xmake run utest "[gpu_driven]"
 
 ## Cluster 混合光栅与 Visibility Buffer
 
-Sun Temple 的 `--clusters` 或 Renderer Debug 的 **Hybrid raster (cluster colors)** 启用颜色验证路径。组合 `--hiz` 启用跨帧两阶段 Cluster 遮挡剔除。该路径需要 Compute 和 Pixel Shader 支持 Shader Model 6.6 的 64 位 Buffer 原子操作。
+Sun Temple 的 `--clusters` 或 Renderer Debug 的 **Hybrid raster (cluster colors)** 启用 Cluster 光栅。该路径需要 Compute 和 Pixel Shader 支持 Shader Model 6.6 的 64 位 Buffer 原子操作。
 
-资产包 cooker 使用 meshoptimizer 为静态二进制 Mesh 烘焙 Cluster，保存共享顶点映射、局部三角形和包围盒。每个 Cluster 最多 64 个局部顶点和 124 个三角形。旧资产包和松散资产首次进入此路径时生成并缓存派生数据。Device 将场景中各个 Mesh 的 Cluster 几何一次性全量上传，渲染实例共享几何并按帧上传变换。
+资产包 cooker 使用 meshoptimizer 为静态 Mesh 烘焙 Cluster 和 LOD。每个 Cluster 最多 64 个局部顶点和 124 个三角形。层级和选级误差保存于 Mesh 的可选二进制区段。旧资产包使用原始 Cluster，松散资产首次使用时生成并缓存派生数据。场景实例共享上传到 Device 的几何，运行时按屏幕误差选择 LOD，默认误差 1 像素，可用 `--cluster-lod` 调整。
 
-GPU 先做 Cluster 视锥筛选并分流三角形。Compute 光栅化屏幕包围盒两轴均小于 32 像素且位于深度裁剪范围内的三角形。越过阈值或需要深度裁剪的三角形进入硬件列表，由 GPU 间接绘制。两条路径默认在 Graphics Queue 上执行。Sun Temple 传入 `--clusters --async-compute` 时，软光栅在支持的 DX12 设备上改用 Compute Queue。两条路径分别用 64 位原子深度比较更新各自的 Visibility Buffer。Hi-Z 深度解包和颜色 Resolve 等待两路完成后合并像素，深度相同时按三角形 ID 决定胜者。
-
-硬件路径共用一张 D32 深度纹理，提前挡住更远的片元，再执行 Visibility Buffer 原子写入。深度相等的片元继续参与三角形 ID 比较。
-
-Main 使用上一帧的完整 Hi-Z 和上一帧的物体及相机变换测试遮挡。没有有效历史的 Cluster 通过当帧视锥测试后直接进入 Main。Post 用 Main 两路光栅合成的当帧深度建 Hi-Z，仅复查上一帧判为遮挡的 Cluster。最终 Resolve 合并两遍结果，完整深度生成下一帧的 Hi-Z。Device 在帧提交成功后交换两张历史纹理，读写由 Graphics Queue 排序。首帧、分辨率变化和历史帧不连续时，当帧按无历史处理。调试路径双面光栅化。
-
-独立 UAV 的硬光栅按 Cluster 最近深度分桶，由近到远绘制，同一深度桶内按投影覆盖面积从大到小分桶。GPU 把各桶拼接为连续的三角形列表，通过一次间接 Draw 提交。用 `--unsorted-hardware` 可对比原有追加列表。用 `--legacy-seed --unsorted-hardware --direct-software-raster` 可对比原有按面积挑 Seed 的当帧 Hi-Z。
-
-分流后，GPU 将软光栅 mask 非空的 Cluster 压紧为列表，并生成 `DispatchIndirect` 参数。软光栅为列表中的每个 Cluster 发一个 64 线程组，空列表发零个组。用 `--direct-software-raster` 可恢复按全部候选发组的方式做 A/B。
+1. Main 用当前视图做视锥剔除，用上一帧物体和相机变换查询历史 Hi-Z。候选写入可见与待复查列表。历史无效时，通过视锥测试的 Cluster 直接进入 Main。
+2. 可见 Cluster 按投影最长边和深度裁剪条件选择软硬路径。软光栅阈值默认 32 像素，可用 `--software-edge-limit` 调整。Main 的 Count、Reserve、Scatter 按最近深度从近到远、同档投影面积从大到小生成硬光栅区间。
+3. 硬光栅通过间接 Draw 为每个区间提交一个实例，绑定 D32 做 Early-Z。软光栅通过间接 Dispatch 为每个区间提交一个 64 线程组，缓存变换后的顶点，按 wave 选择矩形或扫描线遍历。两路在同一条 Graphics Queue 上先硬后软，对共享的 Visibility Buffer 执行 64 位原子深度比较。
+4. 从 Main 的 Visibility Buffer 提取深度，构建当帧 Hi-Z 并复查待定 Cluster。复查通过时直接追加到 Post 的软硬区间列表，生成两个间接参数后继续写入同一份 D32 和 Visibility Buffer。
+5. Resolve 读取最近三角形和深度，输出 Cluster 调试色及场景深度。最终深度生成下一帧的 Hi-Z。Device 成功提交后发布历史。分辨率变化或帧号不连续时，历史失效。
 
 ```powershell
+xmake run sun_temple game/assets/sun_temple/source --cook
+xmake run sun_temple game/assets/sun_temple/source --clusters --benchmark --frames 150
 xmake run utest "[gpu_clusters]"
-xmake run sun_temple game/assets/sun_temple/source --clusters --hiz
-xmake run sun_temple game/assets/sun_temple/source --clusters --hiz --async-compute
-xmake run sun_temple game/assets/sun_temple/source --hiz --shared-visibility
-xmake run sun_temple game/assets/sun_temple/source --hiz --native-hardware --software-seed-depth --benchmark
 ```
 
-功能测试回读开关 Hi-Z 的图像、GPU 剔除结果和排序后的三角形列表，验证平移相机后遮挡物后方的 Cluster 当帧出现。两张截图位于 `build/test-results/gpu-cluster`。
-
-`--shared-visibility` 在同一条 Graphics Queue 上测试 Nanite 式的共享 Visibility Buffer。硬光栅只绑定 UAV，两路通过 64 位原子操作选出最近的像素结果。DX12 要求同一资源只有一个写入队列，启用 `--async-compute` 时使用各自的 Visibility Buffer。
-
-`--native-hardware` 用硬件深度测试和 `R32_UINT` 附件写三角形 ID。间接绘制按三角形 ID 降序，同深度时保留较小 ID。启用 Hi-Z 时会保留首遍硬光栅的胜者供最终比较。 `--software-seed-depth` 用首遍深度拒绝第二遍软光栅中严格更远的片元。两项可单独或组合测试。
-
-`--software-edge-limit N` 设置软件路径的包围盒边长上限，默认为 32 像素。比较负载时同时看整帧时间、软硬光栅时间和各自的工作量。 `--raster-probe` 回读第二遍软光栅的首遍深度拒绝数和每个活跃 Cluster 的像素测试数。
-
-Sun Temple 可用 `--capture-visibility <bin-path>` 捕获原始 Visibility Buffer。默认文件依次保存软件和硬件结果，`--shared-visibility` 保存合并后的单份结果。每个像素占 64 位，低 32 位为三角形 ID，高 32 位为深度。性能采集时，回读放在预热帧。
+`--capture-visibility <bin-path>` 在预热帧回读共享 Visibility Buffer。每个像素占 64 位，低 32 位为三角形 ID，高 32 位为深度。功能测试验证剔除、同深度像素、硬光栅排序、LOD 和相机移动后当帧补画。
 
 ## 第一阶段：已实现的基础闭环
 

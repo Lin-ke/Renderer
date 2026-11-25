@@ -2,7 +2,6 @@
 #include <stb/stb_image_write.h>
 
 #include "samples/sun_temple/scene.h"
-#include "samples/sun_temple/raster_probe.h"
 #include "engine/core/window/window.h"
 #include "engine/function/framework/world.h"
 #include "engine/function/input/input.h"
@@ -16,6 +15,7 @@
 #include <atomic>
 #include <chrono>
 #include <charconv>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <numeric>
@@ -55,21 +55,17 @@ void sample_memory(const char* name) {
     });
 }
 
-bool capture_cluster_visibility(RDGBuilder& graph, RHIBufferRef& output, bool shared_visibility) {
-    auto first = graph.get_buffer(shared_visibility ? "ClusterSharedVisibility" : "ClusterSoftwareVisibility");
-    auto hardware = shared_visibility ? RDGBufferHandle{UINT32_MAX} : graph.get_buffer("ClusterHardwareVisibility");
-    auto* node = dynamic_cast<RDGBufferNode*>(graph.get_graph()->GetNode(first.id()));
-    if (!node || (!shared_visibility && hardware.id() == UINT32_MAX)) return false;
+bool capture_cluster_visibility(RDGBuilder& graph, RHIBufferRef& output) {
+    auto visibility = graph.get_buffer("ClusterSharedVisibility");
+    auto* node = dynamic_cast<RDGBufferNode*>(graph.get_graph()->GetNode(visibility.id()));
+    if (!node) return false;
     const uint64_t bytes = node->get_info().size;
-    const auto readback = graph.create_buffer("ClusterVisibilityCapture").size(shared_visibility ? bytes : bytes * 2)
+    const auto readback = graph.create_buffer("ClusterVisibilityCapture").size(bytes)
         .memory_usage(MEMORY_USAGE_GPU_TO_CPU).finish();
-    auto capture = graph.create_copy_pass("CaptureClusterVisibility").read_buffer(first).write_buffer(readback);
-    if (!shared_visibility) capture.read_buffer(hardware);
-    capture.execute([first, hardware, readback, bytes, shared_visibility](RDGPassContext ctx) {
-        const auto dst = ctx.builder->resolve(readback);
-        ctx.command->copy_buffer(ctx.builder->resolve(first), 0, dst, 0, bytes);
-        if (!shared_visibility) ctx.command->copy_buffer(ctx.builder->resolve(hardware), 0, dst, bytes, bytes);
-    }).finish();
+    graph.create_copy_pass("CaptureClusterVisibility").read_buffer(visibility).write_buffer(readback)
+        .execute([visibility, readback, bytes](RDGPassContext ctx) {
+            ctx.command->copy_buffer(ctx.builder->resolve(visibility), 0, ctx.builder->resolve(readback), 0, bytes);
+        }).finish();
     return graph.extract_buffer(readback, output);
 }
 
@@ -92,7 +88,7 @@ bool write_cluster_visibility(const std::filesystem::path& path, const RHIBuffer
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::puts("Usage: xmake run sun_temple <source-directory> [--project <directory>] [--reimport] [--cook] [--loose] [--capture <png-path>] [--capture-visibility <bin-path>] [--frames N] [--benchmark] [--benchmark-lite] [--profile] [--profile-probes] [--profile-output <json-path>] [--bloom] [--gpu-driven] [--gpu-driven-gbuffer] [--clusters] [--hiz] [--legacy-seed] [--unsorted-hardware] [--direct-software-raster] [--async-compute | --shared-visibility] [--native-hardware] [--software-seed-depth] [--software-edge-limit N] [--raster-probe] [--verbose]");
+        std::puts("Usage: xmake run sun_temple <source-directory> [--project <directory>] [--reimport] [--cook] [--loose] [--capture <png-path>] [--capture-visibility <bin-path>] [--frames N] [--benchmark] [--benchmark-lite] [--profile] [--profile-probes] [--profile-output <json-path>] [--bloom] [--gpu-driven] [--gpu-driven-gbuffer] [--clusters] [--cluster-lod pixels] [--hiz] [--software-edge-limit N] [--verbose]");
         return 1;
     }
     std::filesystem::path source_dir = argv[1];
@@ -111,10 +107,7 @@ int main(int argc, char** argv) {
     bool gpu_driven_gbuffer = false;
     bool hi_z = false;
     bool clusters = false;
-    bool async_compute = false;
-    bool shared_visibility = false;
     render::GpuClusterRasterOptions raster_options;
-    bool raster_probe_enabled = false;
     std::string capture_path;
     std::filesystem::path visibility_path;
     int max_frames = 0;
@@ -135,14 +128,17 @@ int main(int argc, char** argv) {
         else if (arg == "--gpu-driven-gbuffer") gpu_driven_gbuffer = true;
         else if (arg == "--hiz") { gpu_driven_gbuffer = true; hi_z = true; }
         else if (arg == "--clusters") clusters = true;
-        else if (arg == "--legacy-seed") { raster_options.legacy_seed = true; clusters = hi_z = true; }
-        else if (arg == "--unsorted-hardware") raster_options.sort_hardware = false;
-        else if (arg == "--direct-software-raster") raster_options.compact_software = false;
-        else if (arg == "--async-compute") async_compute = true;
-        else if (arg == "--no-async-compute") async_compute = false;
-        else if (arg == "--shared-visibility") shared_visibility = true;
-        else if (arg == "--native-hardware") { raster_options.native_hardware = true; clusters = true; }
-        else if (arg == "--software-seed-depth") { raster_options.software_seed_depth = true; clusters = hi_z = true; }
+        else if (arg == "--cluster-lod" && i + 1 < argc) {
+            const std::string_view value = argv[++i];
+            const auto end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, raster_options.lod_pixel_error);
+            if (parsed.ec != std::errc() || parsed.ptr != end || !std::isfinite(raster_options.lod_pixel_error) ||
+                raster_options.lod_pixel_error <= 0.0f) {
+                std::fprintf(stderr, "--cluster-lod expects a positive pixel error.\n");
+                return 1;
+            }
+            clusters = true;
+        }
         else if (arg == "--software-edge-limit" && i + 1 < argc) {
             const std::string_view value = argv[++i];
             const auto end = value.data() + value.size();
@@ -154,31 +150,13 @@ int main(int argc, char** argv) {
             }
             clusters = true;
         }
-        else if (arg == "--raster-probe") raster_probe_enabled = true;
         else if (arg == "--capture" && i + 1 < argc) capture_path = argv[++i];
         else if (arg == "--capture-visibility" && i + 1 < argc) visibility_path = argv[++i];
         else if (arg == "--frames" && i + 1 < argc) max_frames = std::atoi(argv[++i]);
         else { std::printf("Unknown/incomplete argument: %s\n", argv[i]); return 1; }
     }
     if (max_frames < 0) { std::puts("Frame count must be positive"); return 1; }
-    if (shared_visibility && async_compute) {
-        std::fprintf(stderr, "D3D12 requires one writer queue for a shared UAV. Select --shared-visibility or --async-compute.\n");
-        return 1;
-    }
-    if (shared_visibility && raster_options.native_hardware) {
-        std::fprintf(stderr, "Select --shared-visibility or --native-hardware.\n");
-        return 1;
-    }
-    if (shared_visibility || !visibility_path.empty()) clusters = true;
-    if (raster_probe_enabled) {
-        clusters = true;
-        hi_z = true;
-        async_compute = false;
-        profile_enabled = true;
-        raster_options.legacy_seed = true;
-        raster_options.sort_hardware = false;
-        raster_options.compact_software = false;
-    }
+    if (!visibility_path.empty()) clusters = true;
     profile_enabled |= benchmark_enabled;
     if ((profile_enabled || benchmark_lite) && max_frames == 0) max_frames = profile_probes ? 40 : benchmark_warmup + 300;
     if ((benchmark_enabled || benchmark_lite) && max_frames <= benchmark_warmup) {
@@ -202,7 +180,7 @@ int main(int argc, char** argv) {
     }
     mode.set(EngineContext::StartMode::Window);
     mode.set(EngineContext::StartMode::Render);
-    if (!capture_path.empty() || !visibility_path.empty() || raster_probe_enabled) mode.set(EngineContext::StartMode::HiddenWindow);
+    if (!capture_path.empty() || !visibility_path.empty()) mode.set(EngineContext::StartMode::HiddenWindow);
     auto& profile = ProfileSession::instance();
     if (profile_enabled && !profile.begin("SunTemple")) return 1;
     if (profile_enabled) {
@@ -211,9 +189,8 @@ int main(int argc, char** argv) {
         profile.set_metadata("bloom", bloom_enabled ? "enabled" : "disabled");
         profile.set_metadata("renderer", clusters ? "Cluster hybrid raster" : gpu_driven_gbuffer ? "GPU Driven PBR GBuffer requested" :
             gpu_driven ? "GPU Driven object ID colors" : "deferred PBR");
-        if (hi_z) profile.set_metadata("occlusion", clusters && !raster_options.legacy_seed ?
-            "temporal two-pass Hi-Z" : "same-frame Hi-Z requested");
-        if (raster_probe_enabled) profile.set_metadata("raster_probe", "frozen camera, second software raster pass");
+        if (clusters) profile.set_metadata("occlusion", "temporal two-pass Hi-Z");
+        else if (hi_z) profile.set_metadata("occlusion", "same-frame Hi-Z requested");
         profile.set_metadata("resolution", "1280x720");
         profile.set_metadata("threading", "Game / Render / Device");
 #ifdef _DEBUG_
@@ -252,59 +229,29 @@ int main(int argc, char** argv) {
         EngineContext::exit();
         return 1;
     }
-    if (shared_visibility && !renderer->supports_cluster_shared_visibility()) {
-        std::fprintf(stderr, "Could not initialize the shared visibility pipelines.\n");
-        EngineContext::exit();
-        return 1;
-    }
-    if ((raster_options.native_hardware && !renderer->supports_cluster_native_hardware()) ||
-        (raster_options.software_seed_depth && !renderer->supports_cluster_software_seed_depth())) {
-        std::fprintf(stderr, "Could not initialize the requested Cluster raster pipelines.\n");
-        EngineContext::exit();
-        return 1;
-    }
     renderer->set_show_ui(false);
     renderer->bloom_settings_.enabled = bloom_enabled;
     renderer->enable_gpu_driven_ = gpu_driven;
     renderer->enable_gpu_driven_gbuffer_ = gpu_driven_gbuffer;
     renderer->enable_gpu_hi_z_ = hi_z;
     renderer->enable_gpu_clusters_ = clusters;
-    renderer->enable_gpu_cluster_async_ = async_compute;
-    renderer->enable_gpu_cluster_shared_visibility_ = shared_visibility;
     renderer->cluster_raster_options_ = raster_options;
-    if (profile_enabled && clusters) profile.set_metadata("cluster_async_compute",
-        !async_compute ? "disabled" : renderer->supports_async_compute() ? "enabled" : "unavailable");
-    if (profile_enabled && clusters) profile.set_metadata("cluster_visibility", shared_visibility ? "shared UAV" : "split UAVs");
     if (profile_enabled && clusters) {
-        profile.set_metadata("cluster_hardware_output", raster_options.native_hardware ? "D32 + R32_UINT" : "atomic UAV");
-        profile.set_metadata("cluster_hardware_order", raster_options.native_hardware ? "primitive ID" :
-            raster_options.sort_hardware && !shared_visibility ? "depth and coverage buckets" : "append");
-        profile.set_metadata("cluster_software_seed_depth", raster_options.software_seed_depth ? "enabled" : "disabled");
-        profile.set_metadata("cluster_software_dispatch", raster_options.compact_software ? "indirect active clusters" : "direct all candidates");
+        profile.set_metadata("cluster_visibility", "shared UAV, graphics queue");
+        profile.set_metadata("cluster_lod_pixel_error", std::to_string(raster_options.lod_pixel_error));
+        profile.set_metadata("cluster_hardware_depth", "D32");
+        profile.set_metadata("cluster_hardware_order", "depth and coverage buckets");
+        profile.set_metadata("cluster_binning", "Main sorted ranges, Post append");
         profile.set_metadata("cluster_software_edge_limit", std::to_string(raster_options.software_edge_limit));
     }
 
-    std::optional<sun_temple::RasterProbe> raster_probe;
-    std::atomic_bool raster_probe_ok{true};
     RHIBufferRef visibility_readback;
     std::atomic_bool visibility_capture_ok{true};
-    if (raster_probe_enabled) {
-        raster_probe.emplace();
-        bool ready = false;
-        EngineContext::run_device_task([&] { ready = raster_probe->init(); });
-        if (!ready) {
-            std::fprintf(stderr, "Could not initialize the raster probe pipelines.\n");
-            raster_probe.reset();
-            EngineContext::exit();
-            return 1;
-        }
-    }
-    if (raster_probe || !visibility_path.empty()) {
+    if (!visibility_path.empty()) {
         const uint64_t visibility_frame = max_frames > 0 && max_frames < 3 ? uint64_t(max_frames - 1) : 2;
         renderer->set_custom_rdg_build_func([&, visibility_frame](RDGBuilder& graph, const RenderPacket& packet) {
-            if (raster_probe && !raster_probe->record(graph, packet)) raster_probe_ok = false;
-            if (!visibility_path.empty() && packet.frame_id == visibility_frame &&
-                !capture_cluster_visibility(graph, visibility_readback, packet.gpu_cluster_shared_visibility)) visibility_capture_ok = false;
+            if (packet.frame_id == visibility_frame && !capture_cluster_visibility(graph, visibility_readback))
+                visibility_capture_ok = false;
         });
     }
 
@@ -365,15 +312,11 @@ int main(int argc, char** argv) {
                 const auto now = std::chrono::steady_clock::now();
                 const float delta_time = std::chrono::duration<float>(now - last).count();
                 last = now;
-                if (!raster_probe_enabled) {
-                    Input::get_instance().tick();
-                    if (can_save_scene && Input::get_instance().is_key_down(Key::LeftControl) && Input::get_instance().is_key_pressed(Key::S)) {
-                        EngineContext::world()->save_active_scene();
-                    }
-                    EngineContext::world()->tick(delta_time);
-                } else if (frames == 0) {
-                    EngineContext::world()->tick(0.0f);
+                Input::get_instance().tick();
+                if (can_save_scene && Input::get_instance().is_key_down(Key::LeftControl) && Input::get_instance().is_key_pressed(Key::S)) {
+                    EngineContext::world()->save_active_scene();
                 }
+                EngineContext::world()->tick(delta_time);
                 if (!EngineContext::render_frame()) { result = 1; break; }
                 ++frames;
                 if (benchmark_lite && frames == benchmark_warmup) {
@@ -387,15 +330,6 @@ int main(int argc, char** argv) {
                         profile.end_operation(first_frame);
                         profile.end_operation(startup);
                         sample_memory("FirstFrameReady");
-                        if (raster_probe) {
-                            bool ready = false;
-                            if (raster_probe_ok) EngineContext::run_device_task([&] { ready = raster_probe->prepare_atomic_inputs(); });
-                            if (!ready) {
-                                std::fprintf(stderr, "Could not read consistent GPU raster probe counts.\n");
-                                result = 1;
-                                break;
-                            }
-                        }
                     }
                 }
                 if (!capture_path.empty() && frames == 3) {
@@ -423,10 +357,6 @@ int main(int argc, char** argv) {
                 if (!saved) result = 1;
                 std::printf("Sun Temple visibility %s: %s\n", saved ? "saved" : "failed", visibility_path.string().c_str());
             }
-            if (!raster_probe_ok) {
-                std::fprintf(stderr, "Could not record the raster probe against the frozen scene.\n");
-                result = 1;
-            }
             if (benchmark_start && frames > benchmark_warmup) {
                 const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - *benchmark_start).count();
                 const int completed = frames - benchmark_warmup;
@@ -441,12 +371,9 @@ int main(int argc, char** argv) {
             EngineContext::world()->set_active_scene(nullptr);
         }
     }
-    if (raster_probe || !visibility_path.empty()) {
+    if (!visibility_path.empty()) {
         renderer->clear_custom_rdg_build_func();
-        EngineContext::run_device_task([&] {
-            raster_probe.reset();
-            visibility_readback.reset();
-        });
+        EngineContext::run_device_task([&] { visibility_readback.reset(); });
     }
     EngineContext::exit();
     if (profile_enabled) {

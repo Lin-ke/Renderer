@@ -2,7 +2,9 @@
 
 #include "engine/core/math/math.h"
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -21,14 +23,31 @@ struct MeshCluster {
 };
 static_assert(sizeof(MeshCluster) == 48);
 
-struct MeshClusterGeometry {
-    std::vector<Vec3> positions;
+struct MeshClusterLod {
+    Vec4 coarser_sphere{0, 0, 0, 0};
+    Vec4 refined_sphere{0, 0, 0, 0};
+    float coarser_error = (std::numeric_limits<float>::max)();
+    float refined_error = 0;
+};
+static_assert(sizeof(MeshClusterLod) == 40);
+
+struct MeshClusterTable {
     std::vector<MeshCluster> clusters;
     std::vector<uint32_t> vertex_indices;
     std::vector<uint32_t> packed_triangles;
 };
 
+struct MeshClusterLodData : MeshClusterTable {
+    std::vector<MeshClusterLod> selection;
+};
+
+struct MeshClusterGeometry : MeshClusterTable {
+    std::vector<Vec3> positions;
+    std::optional<MeshClusterLodData> cluster_lod;
+};
+
 std::shared_ptr<MeshClusterGeometry> build_mesh_clusters(std::span<const Vec3> positions,
     std::span<const uint32_t> indices);
+std::optional<MeshClusterLodData> build_mesh_cluster_lod(const MeshClusterGeometry& source);
 
 }

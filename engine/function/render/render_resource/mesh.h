@@ -74,6 +74,7 @@ public:
     inline const BoundingBox& get_bounding_box() const { return bounding_box_; }
     inline const BoundingSphere& get_bounding_sphere() const { return bounding_sphere_; }
     std::shared_ptr<const render::MeshClusterGeometry> prepare_cluster_geometry();
+    void bake_cluster_geometry();
 
     // Statistics
     inline uint32_t get_vertex_count() const { return static_cast<uint32_t>(position_.size()); }
@@ -127,7 +128,7 @@ public:
         if constexpr (Archive::is_loading::value) cluster_geometry_.reset();
         ar(cereal::base_class<Asset>(this));
         ar(cereal::make_nvp("name", name_));
-        const bool clustered = serialize_vertices(ar);
+        const auto cluster_archive = serialize_vertices(ar);
         // Mesh archives use the original index order. Convert at the archive
         // boundary so existing assets and counter-clockwise draws both work.
         if constexpr (Archive::is_loading::value) {
@@ -143,19 +144,29 @@ public:
         ar(cereal::make_nvp("bounding_sphere", bounding_sphere_));
         if constexpr (std::is_same_v<Archive, cereal::BinaryInputArchive> ||
             std::is_same_v<Archive, cereal::BinaryOutputArchive>) {
-            if (clustered) {
+            if (cluster_archive != ClusterArchive::None) {
                 if constexpr (Archive::is_loading::value) {
                     cluster_geometry_ = std::make_shared<render::MeshClusterGeometry>();
                     cluster_geometry_->positions = position_;
                 }
-                serialize_vertex_array(ar, cluster_geometry_->clusters);
-                serialize_vertex_array(ar, cluster_geometry_->vertex_indices);
-                serialize_vertex_array(ar, cluster_geometry_->packed_triangles);
+                serialize_cluster_table(ar, *cluster_geometry_);
+                if (cluster_archive == ClusterArchive::Lod) {
+                    if constexpr (Archive::is_loading::value) cluster_geometry_->cluster_lod.emplace();
+                    auto& lod = *cluster_geometry_->cluster_lod;
+                    serialize_cluster_table(ar, lod);
+                    serialize_vertex_array(ar, lod.selection);
+                    if constexpr (Archive::is_loading::value) {
+                        if (lod.clusters.empty() || lod.selection.size() != lod.clusters.size())
+                            cluster_geometry_->cluster_lod.reset();
+                    }
+                }
             }
         }
     }
 
 private:
+    enum class ClusterArchive { None, Flat, Lod };
+
     template<class Archive, class T>
     static void serialize_vertex_array(Archive& ar, std::vector<T>& values) {
         static_assert(std::is_trivially_copyable_v<T>);
@@ -166,19 +177,28 @@ private:
     }
 
     template<class Archive>
-    bool serialize_vertices(Archive& ar) {
+    static void serialize_cluster_table(Archive& ar, render::MeshClusterTable& table) {
+        serialize_vertex_array(ar, table.clusters);
+        serialize_vertex_array(ar, table.vertex_indices);
+        serialize_vertex_array(ar, table.packed_triangles);
+    }
+
+    template<class Archive>
+    ClusterArchive serialize_vertices(Archive& ar) {
         if constexpr (std::is_same_v<Archive, cereal::BinaryInputArchive> ||
             std::is_same_v<Archive, cereal::BinaryOutputArchive>) {
             constexpr cereal::size_type raw_vertex_arrays = UINT64_MAX;
             constexpr cereal::size_type raw_vertices_with_clusters = UINT64_MAX - 1;
+            constexpr cereal::size_type raw_vertices_with_cluster_lod = UINT64_MAX - 2;
             auto marker = cluster_geometry_ ? raw_vertices_with_clusters : raw_vertex_arrays;
+            if (cluster_geometry_ && cluster_geometry_->cluster_lod) marker = raw_vertices_with_cluster_lod;
             ar(marker);
             if constexpr (Archive::is_loading::value) {
-                if (marker != raw_vertex_arrays && marker != raw_vertices_with_clusters) {
+                if (marker != raw_vertex_arrays && marker != raw_vertices_with_clusters && marker != raw_vertices_with_cluster_lod) {
                     // Legacy binary meshes put the position count here, followed by compact text vectors.
                     Utils::load_compact_vector_elements(ar, position_, 3, marker);
                     ar(normal_, tangent_, tex_coord_, color_, bone_index_, bone_weight_);
-                    return false;
+                    return ClusterArchive::None;
                 }
             }
             static_assert(sizeof(Vec2) == 2 * sizeof(float) && sizeof(Vec3) == 3 * sizeof(float) &&
@@ -190,7 +210,8 @@ private:
             serialize_vertex_array(ar, color_);
             serialize_vertex_array(ar, bone_index_);
             serialize_vertex_array(ar, bone_weight_);
-            return marker == raw_vertices_with_clusters;
+            if (marker == raw_vertices_with_cluster_lod) return ClusterArchive::Lod;
+            return marker == raw_vertices_with_clusters ? ClusterArchive::Flat : ClusterArchive::None;
         } else {
             ar(cereal::make_nvp("position", position_));
             ar(cereal::make_nvp("normal", normal_));
@@ -199,7 +220,7 @@ private:
             ar(cereal::make_nvp("color", color_));
             ar(cereal::make_nvp("bone_index", bone_index_));
             ar(cereal::make_nvp("bone_weight", bone_weight_));
-            return false;
+            return ClusterArchive::None;
         }
     }
 
