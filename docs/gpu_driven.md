@@ -22,15 +22,16 @@ xmake run utest "[gpu_driven]"
 
 ## Cluster 混合光栅与 Visibility Buffer
 
-Sun Temple 的 `--clusters` 或 Renderer Debug 的 **Hybrid raster (cluster colors)** 启用 Cluster 光栅。该路径需要 Compute 和 Pixel Shader 支持 Shader Model 6.6 的 64 位 Buffer 原子操作。
+Sun Temple 的 `--clusters` 或 Renderer Debug 的 **Cluster hybrid raster (PBR)** 启用 Cluster 光栅和 PBR 着色。该路径需要 Shader Model 6.6、Compute 和 Pixel Shader 的 64 位 Buffer 原子操作及直接索引纹理资源。
 
 资产包 cooker 使用 meshoptimizer 为静态 Mesh 烘焙 Cluster 和 LOD。每个 Cluster 最多 64 个局部顶点和 124 个三角形。层级和选级误差保存于 Mesh 的可选二进制区段。旧资产包使用原始 Cluster，松散资产首次使用时生成并缓存派生数据。场景实例共享上传到 Device 的几何，运行时按屏幕误差选择 LOD，默认误差 1 像素，可用 `--cluster-lod` 调整。
 
 1. Main 用当前视图做视锥剔除，用上一帧物体和相机变换查询历史 Hi-Z。候选写入可见与待复查列表。历史无效时，通过视锥测试的 Cluster 直接进入 Main。
-2. 可见 Cluster 按投影最长边和深度裁剪条件选择软硬路径。软光栅阈值默认 32 像素，可用 `--software-edge-limit` 调整。Main 的 Count、Reserve、Scatter 按最近深度从近到远、同档投影面积从大到小生成硬光栅区间。
-3. 硬光栅通过间接 Draw 为每个区间提交一个实例，绑定 D32 做 Early-Z。软光栅通过间接 Dispatch 为每个区间提交一个 64 线程组，缓存变换后的顶点，按 wave 选择矩形或扫描线遍历。两路在同一条 Graphics Queue 上先硬后软，对共享的 Visibility Buffer 执行 64 位原子深度比较。
-4. 从 Main 的 Visibility Buffer 提取深度，构建当帧 Hi-Z 并复查待定 Cluster。复查通过时直接追加到 Post 的软硬区间列表，生成两个间接参数后继续写入同一份 D32 和 Visibility Buffer。
-5. Resolve 读取最近三角形和深度，输出 Cluster 调试色及场景深度。最终深度生成下一帧的 Hi-Z。Device 成功提交后发布历史。分辨率变化或帧号不连续时，历史失效。
+2. 可见的不透明 Cluster 按投影最长边和深度裁剪条件选择软硬路径。软光栅阈值默认 32 像素，可用 `--software-edge-limit` 调整。Main 的 Count、Reserve、Scatter 按最近深度从近到远、同档投影面积从大到小生成不透明硬光栅区间。双面 Masked Cluster 进入单独的硬光栅桶。
+3. 不透明硬光栅通过间接 Draw 为每个区间提交一个实例，读写 D32 做 Early-Z。双面 Masked 硬光栅只读 D32，通过 Alpha 裁剪的片元才写 Visibility Buffer。软光栅为每个区间间接派发一个 64 线程组，缓存变换后的顶点，按 wave 选择矩形或扫描线遍历。三路都在 Graphics Queue 上对共享的 Visibility Buffer 执行 64 位原子深度比较。
+4. 从 Main 的 Visibility Buffer 直接归约最大深度，构建当帧 Hi-Z 并复查待定 Cluster。复查通过的 Cluster 追加到 Post 的对应光栅列表，再通过间接参数补写共享 Visibility Buffer。
+5. 全屏逐像素 Resolve 读取最近三角形和深度，重建透视校正的 UV、纹理梯度和法线，按常规材质规则写入 GBuffer。最终 Visibility Buffer 生成下一帧的 Hi-Z。两份金字塔都在同一个线程组内归约最多四级。Device 成功提交后发布历史。分辨率变化或帧号不连续时，历史失效。
+6. 背面剔除的不透明 PBR 和双面 Masked PBR 可以进入 Cluster 路径。其余常规 PBR 批次加载 Resolve 输出的 GBuffer 颜色附件和深度后补画。两路共用一次延迟光照。
 
 ```powershell
 xmake run sun_temple game/assets/sun_temple/source --cook
@@ -38,7 +39,7 @@ xmake run sun_temple game/assets/sun_temple/source --clusters --benchmark --fram
 xmake run utest "[gpu_clusters]"
 ```
 
-`--capture-visibility <bin-path>` 在预热帧回读共享 Visibility Buffer。每个像素占 64 位，低 32 位为三角形 ID，高 32 位为深度。功能测试验证剔除、同深度像素、硬光栅排序、LOD 和相机移动后当帧补画。
+`--capture-visibility <bin-path>` 在预热帧回读共享 Visibility Buffer。每个像素占 64 位，低 32 位为三角形 ID，高 32 位为深度。功能测试验证剔除、同深度像素、硬光栅排序、LOD、双面 Alpha 裁剪和遮挡变化后的当帧补画。
 
 ## 第一阶段：已实现的基础闭环
 

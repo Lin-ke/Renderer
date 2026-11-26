@@ -28,7 +28,7 @@ CPU/GPU 时间线支持鼠标滚轮以指针位置为中心缩放、拖动或 Sh
 xmake run sun_temple game/assets/sun_temple/source --clusters --benchmark --frames 150 --capture-visibility build/test-results/gpu-cluster/visibility.bin --profile-output build/test-results/gpu-cluster/profile.json
 ```
 
-稳态统计排除前 30 帧。报告记录 Main 分桶、Post 复查和列表生成、两阶段软硬光栅及 Pipeline Statistics。对比这些 Pass 时固定视角、分辨率、LOD 误差和软光栅阈值。固定相机的 Post 光栅可能为空，可用相机移动场景验证补画和负载变化。
+稳态统计排除前 30 帧。报告记录 Main 分桶、Post 复查和列表生成、两阶段软硬光栅及 Pipeline Statistics。双面 Masked 硬光栅、逐像素材质 Resolve、常规 GBuffer 补画和延迟光照分别计时。对比这些 Pass 时固定视角、分辨率、LOD 误差和软光栅阈值。固定相机的 Post 光栅可能为空，可用相机移动场景验证补画和负载变化。
 
 Sun Temple 的 `StartupToFirstFrame` 从引擎初始化开始计到首帧 GPU 完成且 Present 返回，包含 `EngineInit`、`AssetIndex` 和 `LoadScene`。`FirstFrameReady` 从场景加载开始计到同一个首帧里程碑。首帧只等待一次，后续帧保持异步。`LoadScene` 是加载调用的墙钟时间，可能包含同步上传。其后显式 flush 剩余上传，再采集 `SceneLoaded`。比较端到端时间时直接使用 `StartupToFirstFrame`。
 

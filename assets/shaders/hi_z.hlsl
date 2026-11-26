@@ -1,28 +1,29 @@
+#include "hi_z_batch.hlsli"
+
 Texture2D<float> source_depth : register(t0);
-RWTexture2D<float> target_depth : register(u0);
+
+float reduce_depth(uint2 pixel, uint2 input_size) {
+    // The pyramid is padded to a power of two. Out-of-viewport pixels are far depth.
+    const uint2 first = pixel * 2;
+    if (any(first >= input_size)) return 1.0;
+    const uint2 last = min(first + 1, input_size - 1);
+    return max(max(source_depth.Load(int3(first, 0)), source_depth.Load(int3(last.x, first.y, 0))),
+        max(source_depth.Load(int3(first.x, last.y, 0)), source_depth.Load(int3(last, 0))));
+}
 
 [numthreads(8, 8, 1)]
 void ReduceHiZCS(uint3 thread : SV_DispatchThreadID) {
-    uint2 input_size;
-    uint2 output_size;
+    uint2 input_size, output_size;
     source_depth.GetDimensions(input_size.x, input_size.y);
     target_depth.GetDimensions(output_size.x, output_size.y);
-    if (any(thread.xy >= output_size)) return;
+    if (all(thread.xy < output_size)) target_depth[thread.xy] = reduce_depth(thread.xy, input_size);
+}
 
-    // The pyramid is padded to a power of two. Out-of-viewport pixels are far depth.
-    const uint2 first = thread.xy * 2;
-    if (any(first >= input_size)) {
-        target_depth[thread.xy] = 1.0;
-        return;
-    }
-    float farthest = 0.0;
-    [unroll] for (uint y = 0; y < 2; ++y) {
-        [unroll] for (uint x = 0; x < 2; ++x) {
-            const uint2 pixel = first + uint2(x, y);
-            // Clamp the partial edge tile and axes already at size one.
-            const uint2 sample_pixel = min(pixel, input_size - 1);
-            farthest = max(farthest, source_depth.Load(int3(sample_pixel, 0)));
-        }
-    }
-    target_depth[thread.xy] = farthest;
+[numthreads(8, 8, 1)]
+void ReduceHiZ4CS(uint3 thread : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint index : SV_GroupIndex) {
+    uint2 input_size, output_size;
+    source_depth.GetDimensions(input_size.x, input_size.y);
+    target_depth.GetDimensions(output_size.x, output_size.y);
+    const float depth = reduce_depth(min(thread.xy, output_size - 1), input_size);
+    write_hi_z_batch(thread.xy, local.xy, index, output_size, depth);
 }

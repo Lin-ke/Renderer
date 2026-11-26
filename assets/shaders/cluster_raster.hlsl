@@ -1,11 +1,5 @@
-struct Cluster {
-    float4 bounds_min;
-    float4 bounds_max;
-    uint vertex_offset;
-    uint triangle_offset;
-    uint triangle_count;
-    uint vertex_count;
-};
+#include "cluster_geometry.hlsli"
+#include "cluster_material.hlsli"
 
 struct ClusterLod {
     float4 coarser_sphere;
@@ -14,23 +8,6 @@ struct ClusterLod {
     float refined_error;
 };
 
-cbuffer View : register(b0) {
-    float4x4 view_projection;
-    float4x4 previous_view_projection;
-    uint2 extent;
-    uint candidate_count;
-    uint software_edge_limit;
-    uint use_history;
-    float lod_pixel_error;
-};
-
-StructuredBuffer<Cluster> clusters : register(t0);
-StructuredBuffer<uint2> candidates : register(t1); // Instance index, cluster index.
-StructuredBuffer<float4x4> models : register(t2);
-StructuredBuffer<float3> positions : register(t3);
-StructuredBuffer<uint> vertex_indices : register(t4);
-StructuredBuffer<uint> packed_triangles : register(t5);
-ByteAddressBuffer visible_pixels : register(t6);
 Texture2D<float> hi_z : register(t7);
 StructuredBuffer<float4x4> previous_models : register(t16);
 StructuredBuffer<ClusterLod> cluster_lod : register(t18);
@@ -41,7 +18,6 @@ StructuredBuffer<uint2> raster_ranges : register(t23);
 StructuredBuffer<uint> raster_bin_counts : register(t24);
 RWByteAddressBuffer visibility : register(u0);
 RWStructuredBuffer<uint> states : register(u1);
-RWTexture2D<float> main_depth : register(u2);
 RWByteAddressBuffer hardware_draw : register(u4);
 RWByteAddressBuffer software_dispatch : register(u14);
 RWStructuredBuffer<uint> visible_cluster_work_output : register(u15);
@@ -49,24 +25,23 @@ RWStructuredBuffer<uint> deferred_cluster_work_output : register(u16);
 RWByteAddressBuffer visible_cluster_dispatch : register(u18);
 RWByteAddressBuffer deferred_cluster_dispatch : register(u19);
 RWStructuredBuffer<uint> raster_bin_key_output : register(u20);
-// Main binds a cursor per bin. Post binds two counters for its software and hardware lists.
+// Main binds a cursor per bin. Post binds one counter per raster list.
 RWStructuredBuffer<uint> raster_bin_cursor : register(u21);
 RWStructuredBuffer<uint2> software_range_output : register(u22);
 RWStructuredBuffer<uint2> hardware_range_output : register(u23);
+RWStructuredBuffer<uint2> masked_range_output : register(u24);
 
-static const uint NO_HIT = 0xffffffff;
 static const uint MAX_GROUPS_X = 65535;
 static const uint GROUP_SIZE = 64;
 static const uint DEPTH_BUCKETS = 20;
 static const uint AREA_BUCKETS = 4;
 static const uint SORT_BUCKETS = DEPTH_BUCKETS * AREA_BUCKETS;
-static const uint RASTER_BINS = SORT_BUCKETS + 1;
+static const uint MASKED_BIN = SORT_BUCKETS + 1;
+static const uint RASTER_BINS = MASKED_BIN + 1;
+static const uint POST_MASKED_COUNTER = 2;
+static const uint MASKED_DRAW_OFFSET = 16;
 static const uint MAX_CLUSTER_TRIANGLES = 124;
 static const float SUBPIXEL_SCALE = 256.0;
-
-uint visibility_address(uint2 pixel) {
-    return (pixel.y * extent.x + pixel.x) * 8;
-}
 
 [numthreads(8, 8, 1)]
 void ClearCS(uint3 id : SV_DispatchThreadID) {
@@ -81,6 +56,7 @@ void ResetClusterCullWorkCS() {
     deferred_cluster_work_output[0] = 0;
     raster_bin_cursor[0] = 0;
     raster_bin_cursor[1] = 0;
+    raster_bin_cursor[POST_MASKED_COUNTER] = 0;
 }
 
 uint3 cluster_dispatch_shape(uint count) {
@@ -183,9 +159,10 @@ void classify_cluster(uint3 thread, bool use_lod) {
     const uint id = thread.x + thread.y * MAX_GROUPS_X * GROUP_SIZE;
     if (id >= candidate_count) return;
     const uint2 candidate = candidates[id];
-    const Cluster cluster = clusters[candidate.y];
+    const uint cluster_index = candidate.y & ~CANDIDATE_MASKED_RASTER;
+    const Cluster cluster = clusters[cluster_index];
     const float4x4 local_to_clip = mul(view_projection, models[candidate.x]);
-    if (use_lod && !select_cluster_lod(candidate.y, local_to_clip)) {
+    if (use_lod && !select_cluster_lod(cluster_index, local_to_clip)) {
         states[id] = 0;
         return;
     }
@@ -196,7 +173,10 @@ void classify_cluster(uint3 thread, bool use_lod) {
         if (!previous.outside && occluded(previous)) state = 2;
     }
     states[id] = state;
-    if (state != 0) raster_bin_key_output[id] = select_raster_bin(cluster, current, local_to_clip, state == 1);
+    if (state != 0) {
+        const bool masked = (candidate.y & CANDIDATE_MASKED_RASTER) != 0;
+        raster_bin_key_output[id] = masked ? MASKED_BIN : select_raster_bin(cluster, current, local_to_clip, state == 1);
+    }
     if (state == 1) append_cull_wave(visible_cluster_work_output, id);
     else if (state == 2) append_cull_wave(deferred_cluster_work_output, id);
 }
@@ -240,7 +220,7 @@ void raster_small_triangle(float3 a, float3 b, float3 c, float2 lo, float2 hi, u
     const int2 p1 = int2(b.xy * SUBPIXEL_SCALE);
     const int2 p2 = int2(c.xy * SUBPIXEL_SCALE);
     const int area = edge(p1 - p0, p2 - p0);
-    if (area == 0) return;
+    if (area == 0 || (cull_backfaces && area > 0)) return;
 
     const int winding = area < 0 ? -1 : 1;
     const int2 e0 = (p2 - p1) * winding;
@@ -289,7 +269,7 @@ void raster_software_triangle(float4 a, float4 b, float4 c, uint primitive) {
 }
 
 Cluster load_cluster_vertices(uint id, uint lane) {
-    const uint2 candidate = candidates[id];
+    const uint2 candidate = load_candidate(id);
     const Cluster cluster = clusters[candidate.y];
     precise float4x4 transform = mul(view_projection, models[candidate.x]);
     if (lane < cluster.vertex_count) {
@@ -333,8 +313,9 @@ void bin_raster_ranges(uint3 thread, bool scatter) {
             if (WaveReadLaneFirst(bin) == bin) {
                 const uint offset = reserve_raster_bin(bin, scatter);
                 if (scatter) {
-                    const uint2 range = uint2(id, clusters[candidates[id].y].triangle_count);
+                    const uint2 range = uint2(id, clusters[load_candidate(id).y].triangle_count);
                     if (bin == 0) software_range_output[offset] = range;
+                    else if (bin == MASKED_BIN) masked_range_output[offset] = range;
                     else hardware_range_output[offset] = range;
                 }
                 done = true;
@@ -353,12 +334,14 @@ void ReserveRasterRangesCS() {
     software_dispatch.Store3(0, cluster_dispatch_shape(raster_bin_cursor[0]));
     raster_bin_cursor[0] = 0;
     uint hw_count = 0;
-    for (uint bin = 1; bin < RASTER_BINS; ++bin) {
+    for (uint bin = 1; bin < MASKED_BIN; ++bin) {
         const uint count = raster_bin_cursor[bin];
         raster_bin_cursor[bin] = hw_count;
         hw_count += count;
     }
     hardware_draw.Store4(0, uint4(MAX_CLUSTER_TRIANGLES * 3, hw_count, 0, 0));
+    hardware_draw.Store4(MASKED_DRAW_OFFSET, uint4(MAX_CLUSTER_TRIANGLES * 3, raster_bin_cursor[MASKED_BIN], 0, 0));
+    raster_bin_cursor[MASKED_BIN] = 0;
 }
 
 [numthreads(GROUP_SIZE, 1, 1)]
@@ -380,13 +363,6 @@ void RasterSoftwareRangeCS(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) 
     }
 }
 
-[numthreads(8, 8, 1)]
-void UnpackDepthCS(uint3 id : SV_DispatchThreadID) {
-    if (any(id.xy >= extent)) return;
-    const uint packed_depth = visible_pixels.Load2(visibility_address(id.xy)).y;
-    main_depth[id.xy] = packed_depth == NO_HIT ? 1.0 : asfloat(packed_depth);
-}
-
 bool occluded(Projection p) {
     if (!p.projectable) return false;
     const float2 limit = float2(extent) - 1.0;
@@ -405,7 +381,7 @@ void CullDeferredClustersCS(uint3 thread : SV_DispatchThreadID) {
     const uint index = thread.x + thread.y * MAX_GROUPS_X * GROUP_SIZE;
     if (index >= deferred_cluster_work[0]) return;
     const uint id = deferred_cluster_work[1 + index];
-    const uint2 candidate = candidates[id];
+    const uint2 candidate = load_candidate(id);
     const Cluster cluster = clusters[candidate.y];
     const Projection p = project_bounds(cluster, mul(view_projection, models[candidate.x]));
     if (occluded(p)) {
@@ -414,8 +390,11 @@ void CullDeferredClustersCS(uint3 thread : SV_DispatchThreadID) {
     }
 
     const uint2 range = uint2(id, cluster.triangle_count);
-    if (raster_bin_keys[id] == 0) {
+    const uint bin = raster_bin_keys[id];
+    if (bin == 0) {
         software_range_output[reserve_raster_bin(0, true)] = range;
+    } else if (bin == MASKED_BIN) {
+        masked_range_output[reserve_raster_bin(POST_MASKED_COUNTER, true)] = range;
     } else {
         hardware_range_output[reserve_raster_bin(1, true)] = range;
     }
@@ -425,6 +404,7 @@ void CullDeferredClustersCS(uint3 thread : SV_DispatchThreadID) {
 void BuildPostRasterDispatchCS() {
     software_dispatch.Store3(0, cluster_dispatch_shape(raster_bin_counts[0]));
     hardware_draw.Store4(0, uint4(MAX_CLUSTER_TRIANGLES * 3, raster_bin_counts[1], 0, 0));
+    hardware_draw.Store4(MASKED_DRAW_OFFSET, uint4(MAX_CLUSTER_TRIANGLES * 3, raster_bin_counts[POST_MASKED_COUNTER], 0, 0));
 }
 
 struct HardwareVertex {
@@ -432,32 +412,58 @@ struct HardwareVertex {
     nointerpolation uint primitive : TEXCOORD0;
 };
 
-HardwareVertex hardware_vertex(uint corner, uint primitive) {
-    HardwareVertex output;
-    output.primitive = primitive;
-    const uint2 candidate = candidates[primitive >> 7];
+HardwareVertex hardware_vertex(uint vertex, uint instance, out uint vertex_id) {
+    const uint2 range = raster_ranges[instance];
+    const uint triangle_index = vertex / 3;
+    vertex_id = 0;
+    HardwareVertex output = {float4(0, 0, -1, 1), NO_HIT};
+    if (triangle_index >= range.y) return output;
+    output.primitive = (range.x << 7) | triangle_index;
+    const uint2 candidate = load_candidate(range.x);
     const Cluster cluster = clusters[candidate.y];
-    const uint packed_indices = packed_triangles[cluster.triangle_offset + (primitive & 127u)];
-    const uint index = (packed_indices >> (corner * 8)) & 255u;
+    const uint packed_indices = packed_triangles[cluster.triangle_offset + triangle_index];
+    const uint index = (packed_indices >> ((vertex % 3) * 8)) & 255u;
+    vertex_id = vertex_indices[cluster.vertex_offset + index];
     precise float4x4 transform = mul(view_projection, models[candidate.x]);
-    precise float4 position = mul(transform, float4(positions[vertex_indices[cluster.vertex_offset + index]], 1.0));
+    precise float4 position = mul(transform, float4(positions[vertex_id], 1.0));
     output.position = position;
     return output;
 }
 
 HardwareVertex HardwareRasterVS(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
-    const uint2 range = raster_ranges[instance];
-    const uint triangle_index = vertex / 3;
-    if (triangle_index < range.y) return hardware_vertex(vertex % 3, (range.x << 7) | triangle_index);
-    HardwareVertex output;
-    output.position = float4(0, 0, -1, 1);
-    output.primitive = NO_HIT;
-    return output;
+    uint vertex_id;
+    return hardware_vertex(vertex, instance, vertex_id);
 }
 
 [earlydepthstencil]
 void HardwareRasterPS(HardwareVertex input) {
     write_visibility(uint2(input.position.xy), input.position.z, input.primitive);
+}
+
+struct MaskedHardwareVertex {
+    float4 position : SV_Position;
+    nointerpolation uint primitive : TEXCOORD0;
+    float2 uv : TEXCOORD1;
+};
+
+MaskedHardwareVertex HardwareMaskedVS(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
+    uint vertex_id;
+    const HardwareVertex base = hardware_vertex(vertex, instance, vertex_id);
+    MaskedHardwareVertex output = {base.position, base.primitive, float2(0, 0)};
+    if (base.primitive != NO_HIT) output.uv = material_vertices[vertex_id].uv;
+    return output;
+}
+
+// The D32 attachment is read-only here. Alpha holes leave visibility and the depth pyramid untouched.
+[earlydepthstencil]
+void HardwareMaskedPS(MaskedHardwareVertex input) {
+    const uint instance = candidates[input.primitive >> 7].x;
+    const GpuMaterial material = cluster_materials[material_instances[instance].material_index];
+    Texture2D<float4> albedo = ResourceDescriptorHeap[NonUniformResourceIndex(material.texture_indices_0.x)];
+    const float alpha = albedo.Sample(material_sampler, input.uv).a;
+    if (alpha >= material.parameters.alpha_clip) {
+        write_visibility(uint2(input.position.xy), input.position.z, input.primitive);
+    }
 }
 
 float4 ResolveVS(uint vertex : SV_VertexID) : SV_Position {
@@ -473,7 +479,7 @@ ResolveOutput ResolvePS(float4 position : SV_Position) {
     output.color = float4(0, 0, 0, 1);
     output.depth = 1.0;
     if (packed.x != NO_HIT) {
-        const uint cluster_id = candidates[packed.x >> 7].y;
+        const uint cluster_id = load_candidate(packed.x >> 7).y;
         const uint color = (cluster_id + 1) * 0x9e3779b9u;
         output.color = float4(float3(color & 255u, (color >> 8) & 255u, (color >> 16) & 255u) / 255.0, 1.0);
         output.depth = asfloat(packed.y);

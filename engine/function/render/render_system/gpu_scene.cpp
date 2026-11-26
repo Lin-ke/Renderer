@@ -157,13 +157,18 @@ bool GpuSceneFrame::bind(RDGBuilder& graph) const {
 
 bool GpuScene::prepare_materials(GpuSceneFrame& frame) {
     PROFILE_FUNCTION();
+    return upload_gpu_materials(frame.materials_, frame.indexed_textures_, frame.material_buffer_);
+}
+
+bool upload_gpu_materials(std::span<const std::shared_ptr<const DrawMaterial>> materials,
+    const RHIDescriptorSetRef& indexed_textures, const RHIBufferRef& buffer) {
     auto backend = EngineContext::rhi();
     auto* render_system = EngineContext::render_system();
     const auto fallbacks = GBufferPass::fallback_textures(*render_system);
     std::unordered_map<const RHITexture*, uint32_t> texture_indices;
-    std::vector<GpuSceneMaterial> data(frame.materials_.size());
-    for (size_t i = 0; i < frame.materials_.size(); ++i) {
-        const auto& material = *frame.materials_[i];
+    std::vector<GpuSceneMaterial> data(materials.size());
+    for (size_t i = 0; i < materials.size(); ++i) {
+        const auto& material = *materials[i];
         auto& output = data[i];
         output.parameters = *material.pbr;
         for (uint32_t slot = 0; slot < material.textures.size(); ++slot) {
@@ -172,18 +177,18 @@ bool GpuScene::prepare_materials(GpuSceneFrame& frame) {
             if (inserted) {
                 auto view = backend->create_texture_view({.texture = texture, .view_type = VIEW_TYPE_2D,
                     .subresource = {.aspect = TEXTURE_ASPECT_COLOR}});
-                const auto index = frame.indexed_textures_->index_texture(view);
+                const auto index = indexed_textures->index_texture(view);
                 if (!index) return false;
                 entry->second = *index;
             }
             output.texture_indices[slot] = entry->second;
         }
     }
-    auto* mapped = frame.material_buffer_->map();
+    auto* mapped = buffer->map();
     if (!mapped) return false;
     const auto size = data.size() * sizeof(GpuSceneMaterial);
     memcpy(mapped, data.data(), size);
-    frame.material_buffer_->unmap_written_range(0, size);
+    buffer->unmap_written_range(0, size);
     return true;
 }
 

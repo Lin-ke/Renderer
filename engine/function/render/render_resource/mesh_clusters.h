@@ -41,8 +41,16 @@ struct MeshClusterLodData : MeshClusterTable {
     std::vector<MeshClusterLod> selection;
 };
 
+struct ClusterMaterialVertex {
+    Vec3 normal{0, 0, 0};
+    Vec2 uv{0, 0};
+    Vec4 tangent{0, 0, 0, 1};
+};
+static_assert(sizeof(ClusterMaterialVertex) == 36);
+
 struct MeshClusterGeometry : MeshClusterTable {
     std::vector<Vec3> positions;
+    std::vector<ClusterMaterialVertex> material_vertices;
     std::optional<MeshClusterLodData> cluster_lod;
 };
 

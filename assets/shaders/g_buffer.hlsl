@@ -21,37 +21,13 @@ cbuffer PerObject : register(b1) {
 };
 #endif
 
-struct MaterialParameters {
-    float4 albedo;
-    float roughness;
-    float metallic;
-    float emission;
-    float alpha_clip;
-    float specular;             // Specular multiplier for F0
-    float use_albedo_map;       // t0
-    float use_normal_map;       // t1
-    float use_arm_map;          // t2 (AO=R, Roughness=G, Metallic=B)
-    float use_roughness_map;    // t3
-    float use_metallic_map;     // t4
-    float use_ao_map;           // t5
-    float use_emission_map;     // t6
-};
-
 #ifdef GPU_DRIVEN_GBUFFER
-struct GpuMaterial {
-    MaterialParameters parameters;
-    uint4 texture_indices_0;
-    uint4 texture_indices_1;
-};
-StructuredBuffer<GpuMaterial> materials : register(t5);
-
 float4 sample_texture(uint index, float2 uv) {
     Texture2D<float4> texture_view = ResourceDescriptorHeap[NonUniformResourceIndex(index)];
     return texture_view.Sample(default_sampler, uv);
 }
-#define SAMPLE_TEXTURE(name, index) sample_texture(material.index, input.texcoord)
+#define SAMPLE_TEXTURE(name, index) sample_texture(material.index, uv)
 #else
-cbuffer Material : register(b2) { MaterialParameters direct_material; };
 Texture2D albedo_map : register(t0);
 Texture2D normal_map : register(t1);
 Texture2D arm_map : register(t2);
@@ -59,7 +35,15 @@ Texture2D roughness_map : register(t3);
 Texture2D metallic_map : register(t4);
 Texture2D ao_map : register(t5);
 Texture2D emission_map : register(t6);
-#define SAMPLE_TEXTURE(name, index) name.Sample(default_sampler, input.texcoord)
+#define SAMPLE_TEXTURE(name, index) name.Sample(default_sampler, uv)
+#endif
+
+#include "g_buffer_material.hlsli"
+
+#ifdef GPU_DRIVEN_GBUFFER
+StructuredBuffer<GpuMaterial> materials : register(t5);
+#else
+cbuffer Material : register(b2) { MaterialParameters direct_material; };
 #endif
 
 // ============================================================================
@@ -139,89 +123,12 @@ struct PSInput {
     bool front_face : SV_IsFrontFace;
 };
 
-struct PSOutput {
-    float4 albedo_ao : SV_TARGET0;
-    float4 normal_roughness : SV_TARGET1;
-    float4 material_emission : SV_TARGET2;
-};
-
 PSOutput PSMain(PSInput input) {
-    PSOutput output;
 #ifdef GPU_DRIVEN_GBUFFER
     const GpuMaterial material = materials[input.material_index];
-    const MaterialParameters params = material.parameters;
+    return evaluate_material(material.parameters, input.world_normal, input.world_tangent, input.texcoord,
+        input.front_face, material);
 #else
-    const MaterialParameters params = direct_material;
+    return evaluate_material(direct_material, input.world_normal, input.world_tangent, input.texcoord, input.front_face);
 #endif
-    
-    // Sample albedo texture or use constant
-    float3 albedo_color = params.albedo.rgb;
-    float alpha = 1.0;
-    if (params.use_albedo_map > 0.5) {
-        float4 sampled = SAMPLE_TEXTURE(albedo_map, texture_indices_0.x);
-        albedo_color *= sampled.rgb;
-        alpha = sampled.a;
-        // Alpha clip
-        if (params.alpha_clip > 0.0 && alpha < params.alpha_clip) {
-            discard;
-        }
-    }
-    
-    // Get material properties - start with material parameters
-    float roughness_val = params.roughness;
-    float metallic_val = params.metallic;
-    float ao = 1.0;
-    float emission_val = params.emission;
-    
-    // ARM map takes priority if available (AO=R, Roughness=G, Metallic=B)
-    if (params.use_arm_map > 0.5) {
-        float3 arm = SAMPLE_TEXTURE(arm_map, texture_indices_0.z).rgb;
-        ao = arm.r;
-        roughness_val *= arm.g;
-        metallic_val *= arm.b;
-    } else {
-        // Fall back to individual maps
-        if (params.use_ao_map > 0.5) {
-            ao = SAMPLE_TEXTURE(ao_map, texture_indices_1.y).r;
-        }
-        if (params.use_roughness_map > 0.5) {
-            roughness_val *= SAMPLE_TEXTURE(roughness_map, texture_indices_0.w).r;
-        }
-        if (params.use_metallic_map > 0.5) {
-            metallic_val *= SAMPLE_TEXTURE(metallic_map, texture_indices_1.x).r;
-        }
-    }
-    
-    // Emission map
-    if (params.use_emission_map > 0.5) {
-        emission_val *= SAMPLE_TEXTURE(emission_map, texture_indices_1.z).r;
-    }
-    
-    // Calculate normal
-    float3 N = normalize(input.world_normal) * (input.front_face ? 1.0 : -1.0);
-    if (params.use_normal_map > 0.5) {
-        // BC5 stores only XY; reconstruct the positive tangent-space Z.
-        float2 xy = SAMPLE_TEXTURE(normal_map, texture_indices_0.y).xy * 2.0 - 1.0;
-        float3 tangent_normal = float3(xy, sqrt(saturate(1.0 - dot(xy, xy))));
-        float3 T = input.world_tangent.xyz - N * dot(N, input.world_tangent.xyz);
-        if (dot(T, T) < 1e-8) {
-            float3 up = abs(N.y) < 0.999 ? float3(0, 1, 0) : float3(1, 0, 0);
-            T = cross(up, N);
-        }
-        T = normalize(T);
-        float3 B = cross(N, T) * input.world_tangent.w;
-        N = normalize(tangent_normal.x * T + tangent_normal.y * B + tangent_normal.z * N);
-    }
-    
-    // Pack normal to [0,1] range for storage
-    float3 packed_normal = N * 0.5 + 0.5;
-    
-    // Output to G-Buffer targets
-    // RT0: Albedo (RGB) + AO (A)
-    output.albedo_ao = float4(albedo_color, ao);
-    // RT1: Normal (RGB) + Roughness (A)
-    output.normal_roughness = float4(packed_normal, roughness_val);
-    // RT2: Metallic (R) + Emission (G) + Specular (B) + _padding (A)
-    output.material_emission = float4(metallic_val, emission_val, params.specular, 0.0);
-    return output;
 }

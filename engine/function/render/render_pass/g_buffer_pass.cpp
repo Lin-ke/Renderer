@@ -225,21 +225,25 @@ void GBufferPass::build(RDGBuilder& builder) {
 
 GBufferOutputHandles GBufferPass::create_targets(RDGBuilder& builder, Extent2D extent, RDGTextureHandle depth) {
     const Extent3D tex_extent{extent.width, extent.height, 1};
+    const auto create = [&](const char* name, RHIFormat format) {
+        return builder.create_texture(name).extent(tex_extent).format(format).allow_render_target().finish();
+    };
     return {
-        builder.create_texture("GBuffer_AlbedoAO").extent(tex_extent).format(get_albedo_ao_format()).allow_render_target().finish(),
-        builder.create_texture("GBuffer_NormalRoughness").extent(tex_extent).format(get_normal_roughness_format()).allow_render_target().finish(),
-        builder.create_texture("GBuffer_Material").extent(tex_extent).format(get_material_emission_format()).allow_render_target().finish(),
+        create("GBuffer_AlbedoAO", get_albedo_ao_format()),
+        create("GBuffer_NormalRoughness", get_normal_roughness_format()),
+        create("GBuffer_Material", get_material_emission_format()),
         depth
     };
 }
 
-void GBufferPass::bind_targets(RDGRenderPassBuilder& pass, const GBufferOutputHandles& targets, AttachmentLoadOp depth_load) {
+void GBufferPass::bind_targets(RDGRenderPassBuilder& pass, const GBufferOutputHandles& targets, AttachmentLoadOp depth_load,
+                              AttachmentLoadOp color_load) {
     pass.color(GBufferData::ALBEDO_AO_INDEX, targets.albedo_ao,
-            ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, {0, 0, 0, 1})
+            color_load, ATTACHMENT_STORE_OP_STORE, {0, 0, 0, 1})
         .color(GBufferData::NORMAL_ROUGHNESS_INDEX, targets.normal_roughness,
-            ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, {0.5f, 0.5f, 1, 1})
+            color_load, ATTACHMENT_STORE_OP_STORE, {0.5f, 0.5f, 1, 1})
         .color(GBufferData::MATERIAL_EMISSION_INDEX, targets.material_emission,
-            ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, {0, 0, 0.5f, 1})
+            color_load, ATTACHMENT_STORE_OP_STORE, {0, 0, 0.5f, 1})
         .depth_stencil(targets.depth, depth_load, ATTACHMENT_STORE_OP_STORE, 1.0f, 0);
 }
 
@@ -250,8 +254,8 @@ std::array<RHITextureRef, 7> GBufferPass::fallback_textures(RenderSystem& render
         renderer.get_fallback_black_texture()};
 }
 
-std::optional<GBufferOutputHandles> GBufferPass::build(RDGBuilder& builder, RDGTextureHandle depth_target, 
-                        const std::vector<DrawBatch>& batches) {
+std::optional<GBufferOutputHandles> GBufferPass::build(RDGBuilder& builder, RDGTextureHandle depth_target,
+                        const std::vector<DrawBatch>& batches, const GBufferOutputHandles* existing_targets) {
     if (!initialized_ || !pipeline_) {
         return std::nullopt;
     }
@@ -268,11 +272,11 @@ std::optional<GBufferOutputHandles> GBufferPass::build(RDGBuilder& builder, RDGT
     
     Extent2D extent = swapchain->get_extent();
     
-    const auto targets = create_targets(builder, extent, depth_target);
+    const auto targets = existing_targets ? *existing_targets : create_targets(builder, extent, depth_target);
     const auto fallbacks = fallback_textures(*render_system);
     auto pass = builder.create_render_pass("GBuffer_Pass")
         .root_signature(root_signature_).descriptor_set(0, descriptor_set_);
-    bind_targets(pass, targets, ATTACHMENT_LOAD_OP_LOAD);
+    bind_targets(pass, targets, ATTACHMENT_LOAD_OP_LOAD, existing_targets ? ATTACHMENT_LOAD_OP_LOAD : ATTACHMENT_LOAD_OP_CLEAR);
     using MaterialViews = std::array<RDGSampledViewHandle, std::tuple_size_v<decltype(fallbacks)>>;
     MaterialViews fallback_views;
     for (size_t slot = 0; slot < fallbacks.size(); ++slot)

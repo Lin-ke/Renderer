@@ -115,7 +115,7 @@ public:
     bool execute_frame(CompiledFrame frame);
     bool submit_async_frame(RDGBuilder& graph, uint32_t frame_slot);
     void replay_command_batches(std::span<const RHICommandListRef> batches, std::span<const RHICommandContextRef> contexts);
-    bool supports_cluster_raster() const { return bool(gpu_cluster_pass_); }
+    bool supports_cluster_raster() const { return gpu_cluster_pass_ && gpu_cluster_pass_->supports_shading(); }
     bool tick(const RenderPacket& packet);
     FrameStats get_frame_stats() const;
     std::vector<FrameStats> take_profile_frame_stats();

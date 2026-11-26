@@ -2,11 +2,14 @@
 #include "test/test_utils.h"
 #include "engine/core/utils/path_utils.h"
 #include "engine/function/asset/asset_manager.h"
+#include "engine/function/render/render_pass/draw_material.h"
 #include "engine/function/render/render_pass/gpu_cluster_pass.h"
+#include "engine/function/render/render_pass/hi_z_pyramid.h"
 #include "engine/function/render/render_resource/mesh.h"
 #include "engine/function/render/render_system/render_system.h"
 #include "engine/main/engine_context.h"
 #include <algorithm>
+#include <bit>
 #include <cereal/archives/binary.hpp>
 #include <cmath>
 #include <sstream>
@@ -375,5 +378,263 @@ TEST_CASE("Cooked Cluster LOD selects fewer triangles with distance and keeps th
     CAPTURE(selected_triangles);
     CHECK((selected_triangles[1] > 0 && selected_triangles[1] < selected_triangles[0]));
     CHECK_FALSE(backend->check_debug_messages("Dynamic Cluster LOD"));
+    test_utils::TestContext::reset();
+}
+
+TEST_CASE("Cluster visibility resolves hardware and software materials into the same GBuffer", "[render][gpu_clusters][dx12]") {
+    test_utils::TestContext::reset();
+    const auto backend = EngineContext::rhi();
+    if (!backend->supports_int64_buffer_atomics() || !backend->supports_direct_resource_indexing())
+        SKIP("Shader Model 6.6 buffer atomics and directly indexed textures required");
+    backend->check_debug_messages();
+    render::GpuClusterPass pass;
+    REQUIRE(pass.init(FORMAT_R8G8B8A8_UNORM, FORMAT_D32_SFLOAT));
+    REQUIRE(pass.supports_shading());
+    auto red = std::make_shared<render::DrawMaterial>();
+    red->pass_mask = PASS_MASK_DEFERRED_PASS;
+    red->pbr.emplace();
+    red->pbr->albedo = Vec4(1, 0, 0, 1);
+    auto green = std::make_shared<render::DrawMaterial>(*red);
+    green->pbr->albedo = Vec4(0, 1, 0, 1);
+    auto left = Mat4::Identity();
+    left.m[3][0] = -0.6f;
+    auto right = Mat4::Identity();
+    right.m[3][0] = 0.5f;
+    const std::array batches{
+        render::DrawBatch{.model_matrix = left, .material_snapshot = red,
+            .cluster_geometry = plane(0.55f, 2.0f, 1)->prepare_cluster_geometry()},
+        render::DrawBatch{.model_matrix = right, .material_snapshot = green,
+            .cluster_geometry = plane(0.06f, 1.5f, 1)->prepare_cluster_geometry()},
+    };
+    auto projection = Mat4::Identity();
+    projection.m[2][2] = 100.0f / 99.9f;
+    projection.m[2][3] = 1.0f;
+    projection.m[3][2] = -10.0f / 99.9f;
+    projection.m[3][3] = 0.0f;
+    constexpr Extent2D extent{129, 127};
+    RDGBuilder graph;
+    const auto depth = graph.create_texture("MaterialDepth").extent({extent.width, extent.height, 1})
+        .format(FORMAT_D32_SFLOAT).allow_depth_stencil().finish();
+    render::GBufferOutputHandles gbuffer;
+    const auto frame = pass.build(graph, batches, projection, RDGTextureHandle{UINT32_MAX}, depth, extent, {}, 0, &gbuffer);
+    REQUIRE(frame);
+    RHITextureRef output;
+    REQUIRE(graph.extract_texture(gbuffer.albedo_ao, output));
+    REQUIRE(graph.compile());
+    REQUIRE(pass.prepare(*frame, graph, 0));
+    backend->get_immediate_command()->submit_pending();
+    const auto pool = backend->create_command_pool({backend->get_queue({QUEUE_TYPE_GRAPHICS, 0})});
+    REQUIRE(pool);
+    const auto command = pool->create_command_list(true);
+    const auto fence = backend->create_fence(true);
+    REQUIRE((command && fence));
+    command->begin_command();
+    REQUIRE(graph.execute_compiled(command, 0));
+    command->end_command();
+    command->execute(fence);
+    fence->wait();
+    const auto readback = backend->create_command_context(nullptr);
+    std::vector<uint8_t> pixels(extent.width * extent.height * 4);
+    REQUIRE(readback->read_texture(output, pixels.data(), pixels.size()));
+    const auto pixel = [&](uint32_t x) {
+        Pixel rgba;
+        std::copy_n(pixels.data() + (63 * extent.width + x) * 4, 4, rgba.data());
+        return rgba;
+    };
+    CHECK(pixel(45) == Pixel{255, 0, 0, 255});
+    CHECK(pixel(86) == Pixel{0, 255, 0, 255});
+    CHECK(pixel(1) == Pixel{0, 0, 0, 255});
+    CHECK_FALSE(backend->check_debug_messages("Cluster material resolve"));
+    test_utils::TestContext::reset();
+}
+
+TEST_CASE("Double-sided masked clusters reveal geometry through alpha holes across Hi-Z frames", "[render][gpu_clusters][dx12]") {
+    test_utils::TestContext::reset();
+    const auto backend = EngineContext::rhi();
+    if (!backend->supports_int64_buffer_atomics() || !backend->supports_direct_resource_indexing())
+        SKIP("Shader Model 6.6 buffer atomics and directly indexed textures required");
+    backend->check_debug_messages();
+
+    const auto albedo = backend->create_texture({.format = FORMAT_R8G8B8A8_UNORM, .extent = {2, 1, 1},
+        .type = RESOURCE_TYPE_TEXTURE});
+    REQUIRE(albedo);
+    const std::array<uint8_t, 8> texels{255, 255, 255, 0, 255, 255, 255, 255};
+    REQUIRE(backend->get_immediate_command()->upload_texture(texels, albedo, {TEXTURE_ASPECT_COLOR, 0, 0, 1}));
+    auto red = std::make_shared<render::DrawMaterial>();
+    red->pass_mask = PASS_MASK_DEFERRED_PASS;
+    red->pbr.emplace();
+    red->pbr->albedo = Vec4(1, 0, 0, 1);
+    auto leaf = std::make_shared<render::DrawMaterial>(*red);
+    leaf->cull_mode = CULL_MODE_NONE;
+    leaf->pbr->albedo = Vec4(0, 1, 0, 1);
+    leaf->pbr->alpha_clip = 0.5f;
+    leaf->pbr->use_albedo_map = 1.0f;
+    leaf->textures[0] = albedo;
+
+    // Back-facing card with a transparent left half and a solid right half.
+    const auto card = Mesh::Create({{-0.5f, -0.5f, 0.75f}, {0.5f, -0.5f, 0.75f},
+        {0.5f, 0.5f, 0.75f}, {-0.5f, 0.5f, 0.75f}}, std::vector<Vec3>(4, Vec3(0, 0, 1)), {},
+        {{0.25f, 0.5f}, {0.75f, 0.5f}, {0.75f, 0.5f}, {0.25f, 0.5f}}, {0, 2, 1, 0, 3, 2});
+    const auto card_geometry = card->prepare_cluster_geometry();
+    const auto background = plane(0.8f, 0.55f, 1)->prepare_cluster_geometry();
+    REQUIRE((card_geometry && background));
+    std::array batches{
+        render::DrawBatch{.object_id = 1, .material_snapshot = red, .cluster_geometry = background},
+        render::DrawBatch{.object_id = 2, .material_snapshot = leaf, .cluster_geometry = card_geometry},
+    };
+    constexpr Extent2D extent{65, 63};
+    const auto pool = backend->create_command_pool({backend->get_queue({QUEUE_TYPE_GRAPHICS, 0})});
+    REQUIRE(pool);
+    render::GpuClusterPass pass;
+    REQUIRE(pass.init(FORMAT_R8G8B8A8_UNORM, FORMAT_D32_SFLOAT));
+    REQUIRE(pass.can_shade(batches[1]));
+    for (uint64_t frame_id = 0; frame_id < 3; ++frame_id) {
+        CAPTURE(frame_id);
+        // Move the card from behind the background to its front while keeping history valid.
+        batches[1].model_matrix.m[3][2] = frame_id == 0 ? 0.0f : -0.5f;
+        batches[1].inv_model_matrix = batches[1].model_matrix.inverse();
+        RDGBuilder graph;
+        const auto depth = graph.create_texture("MaskedDepth").extent({extent.width, extent.height, 1})
+            .format(FORMAT_D32_SFLOAT).allow_depth_stencil().finish();
+        render::GBufferOutputHandles gbuffer;
+        const auto frame = pass.build(graph, batches, Mat4::Identity(), RDGTextureHandle{UINT32_MAX}, depth, extent,
+            {}, frame_id, &gbuffer);
+        REQUIRE(frame);
+        RHITextureRef output, normals;
+        REQUIRE(graph.extract_texture(gbuffer.albedo_ao, output));
+        REQUIRE(graph.extract_texture(gbuffer.normal_roughness, normals));
+        REQUIRE(graph.compile());
+        REQUIRE(pass.prepare(*frame, graph, 0));
+        backend->get_immediate_command()->submit_pending();
+        const auto command = pool->create_command_list(true);
+        const auto fence = backend->create_fence(true);
+        REQUIRE((command && fence));
+        command->begin_command();
+        REQUIRE(graph.execute_compiled(command, 0));
+        command->end_command();
+        command->execute(fence);
+        pass.publish_history(*frame);
+        fence->wait();
+        REQUIRE((output && normals));
+        std::vector<uint8_t> pixels(extent.width * extent.height * 4);
+        const auto readback = backend->create_command_context(nullptr);
+        REQUIRE(readback->read_texture(output, pixels.data(), pixels.size()));
+        const auto pixel = [&](uint32_t x) {
+            Pixel rgba;
+            std::copy_n(pixels.data() + (31 * extent.width + x) * 4, 4, rgba.data());
+            return rgba;
+        };
+        CHECK(pixel(22) == Pixel{255, 0, 0, 255});
+        const Pixel expected = frame_id == 0 ? Pixel{255, 0, 0, 255} : Pixel{0, 255, 0, 255};
+        CHECK(pixel(42) == expected);
+        if (frame_id != 0) {
+            REQUIRE(readback->read_texture(normals, pixels.data(), pixels.size()));
+            CHECK(pixel(42)[2] == 0);
+        }
+    }
+    CHECK_FALSE(backend->check_debug_messages("Double-sided masked clusters"));
+    test_utils::TestContext::reset();
+}
+
+TEST_CASE("Batched cluster Hi-Z preserves max depth at every level", "[render][gpu_clusters][dx12]") {
+    test_utils::TestContext::reset();
+    const auto backend = EngineContext::rhi();
+    if (!backend->supports_int64_buffer_atomics()) SKIP("Shader Model 6.6 buffer int64 atomics required");
+    backend->check_debug_messages();
+    render::GpuClusterPass pass;
+    REQUIRE(pass.init(FORMAT_R8G8B8A8_UNORM, FORMAT_D32_SFLOAT));
+    const auto pool = backend->create_command_pool({backend->get_queue({QUEUE_TYPE_GRAPHICS, 0})});
+    REQUIRE(pool);
+    const std::array batches{render::DrawBatch{.cluster_geometry = plane(1.2f, 2.0f, 3, 0.2f)->prepare_cluster_geometry()}};
+    auto projection = Mat4::Identity();
+    projection.m[2][2] = 100.0f / 99.9f;
+    projection.m[2][3] = 1.0f;
+    projection.m[3][2] = -10.0f / 99.9f;
+    projection.m[3][3] = 0.0f;
+    for (const auto extent : {Extent2D{1, 1}, Extent2D{3, 65}, Extent2D{129, 127}}) {
+        CAPTURE(extent.width, extent.height);
+        RDGBuilder graph;
+        const auto color = graph.create_texture("HiZTestColor").extent({extent.width, extent.height, 1})
+            .format(FORMAT_R8G8B8A8_UNORM).allow_render_target().finish();
+        const auto depth = graph.create_texture("HiZTestDepth").extent({extent.width, extent.height, 1})
+            .format(FORMAT_D32_SFLOAT).allow_depth_stencil().finish();
+        const auto frame = pass.build(graph, batches, projection, color, depth, extent, {}, 0);
+        REQUIRE(frame);
+        RHITextureRef output;
+        REQUIRE(graph.extract_texture(color, output));
+        const auto info = render::get_hi_z_texture_info(extent);
+        std::vector<uint32_t> offsets{0};
+        std::vector<Extent2D> sizes;
+        for (uint32_t mip = 0; mip < info.mip_levels; ++mip) {
+            const auto size = sizes.emplace_back((std::max)(1u, info.extent.width >> mip), (std::max)(1u, info.extent.height >> mip));
+            offsets.push_back(offsets.back() + size.width * size.height);
+        }
+        const auto visibility = graph.get_buffer("ClusterSharedVisibility");
+        const auto visibility_bytes = extent.width * extent.height * 2 * sizeof(uint32_t);
+        const std::array pyramids{graph.get_texture("ClusterMainHiZ"), graph.get_texture("ClusterHistoryHiZ")};
+        auto packed = backend->create_buffer({.size = visibility_bytes, .memory_usage = MEMORY_USAGE_GPU_TO_CPU});
+        auto levels = backend->create_buffer({.size = pyramids.size() * offsets.back() * sizeof(float),
+            .memory_usage = MEMORY_USAGE_GPU_TO_CPU});
+        REQUIRE((packed && levels));
+        const auto packed_dst = graph.create_buffer("PackedDepthReadback").import(packed, RESOURCE_STATE_TRANSFER_DST).finish();
+        const auto levels_dst = graph.create_buffer("HiZReadback").import(levels, RESOURCE_STATE_TRANSFER_DST).finish();
+        auto copy = graph.create_copy_pass("ReadDepthPyramids").read_buffer(visibility)
+            .write_buffer(packed_dst).write_buffer(levels_dst);
+        for (const auto pyramid : pyramids) {
+            for (uint32_t mip = 0; mip < info.mip_levels; ++mip) copy.from(pyramid, {TEXTURE_ASPECT_COLOR, mip, 0, 1});
+        }
+        copy.execute([=](RDGPassContext ctx) {
+            ctx.command->copy_buffer(ctx.builder->resolve(visibility), 0, ctx.builder->resolve(packed_dst), 0, visibility_bytes);
+            for (size_t i = 0; i < pyramids.size(); ++i) {
+                for (uint32_t mip = 0; mip < info.mip_levels; ++mip) {
+                    ctx.command->copy_texture_to_buffer(ctx.builder->resolve(pyramids[i]), {TEXTURE_ASPECT_COLOR, mip, 0, 1},
+                        ctx.builder->resolve(levels_dst), (i * offsets.back() + offsets[mip]) * sizeof(float));
+                }
+            }
+        }).finish();
+        REQUIRE(graph.compile());
+        REQUIRE(pass.prepare(*frame, graph, 0));
+        backend->get_immediate_command()->submit_pending();
+        const auto command = pool->create_command_list(true);
+        const auto fence = backend->create_fence(true);
+        REQUIRE((command && fence));
+        command->begin_command();
+        REQUIRE(graph.execute_compiled(command, 0));
+        command->end_command();
+        command->execute(fence);
+        fence->wait();
+        const auto* pixels = static_cast<const uint32_t*>(packed->map());
+        const auto* actual = static_cast<const float*>(levels->map());
+        REQUIRE((pixels && actual));
+        std::vector<float> source(extent.width * extent.height);
+        for (size_t i = 0; i < source.size(); ++i) {
+            const auto bits = pixels[2 * i + 1];
+            source[i] = bits == UINT32_MAX ? 1.0f : std::bit_cast<float>(bits);
+        }
+        CHECK(std::ranges::any_of(source, [](float value) { return value < 1.0f; }));
+        auto input_size = extent;
+        for (uint32_t mip = 0; mip < info.mip_levels; ++mip) {
+            CAPTURE(mip);
+            const auto output_size = sizes[mip];
+            std::vector<float> expected(output_size.width * output_size.height, 1.0f);
+            for (uint32_t y = 0; y < output_size.height && 2 * y < input_size.height; ++y) {
+                for (uint32_t x = 0; x < output_size.width && 2 * x < input_size.width; ++x) {
+                    float& farthest = expected[y * output_size.width + x];
+                    farthest = 0;
+                    for (uint32_t row = 2 * y; row < (std::min)(2 * y + 2, input_size.height); ++row) {
+                        for (uint32_t col = 2 * x; col < (std::min)(2 * x + 2, input_size.width); ++col)
+                            farthest = (std::max)(farthest, source[row * input_size.width + col]);
+                    }
+                }
+            }
+            for (size_t i = 0; i < pyramids.size(); ++i)
+                CHECK(std::ranges::equal(expected, std::span(actual + i * offsets.back() + offsets[mip], expected.size())));
+            source = std::move(expected);
+            input_size = output_size;
+        }
+        packed->unmap();
+        levels->unmap();
+    }
+    CHECK_FALSE(backend->check_debug_messages("Batched Cluster Hi-Z"));
     test_utils::TestContext::reset();
 }

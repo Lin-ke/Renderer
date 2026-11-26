@@ -142,7 +142,8 @@ void RenderMeshManager::cleanup_for_test() {
 
 void RenderMeshManager::build_rdg(RDGBuilder& builder, RDGTextureHandle color_target,
                                  RDGTextureHandle depth_target, const RenderCamera& camera,
-                                 const RenderLights& lights, bool enable_pbr, bool enable_npr) {
+                                 const RenderLights& lights, bool enable_pbr, bool enable_npr,
+                                 const render::GBufferOutputHandles* existing_gbuffer) {
     if (!initialized_) return;
 
     std::vector<render::DrawBatch> npr_batches;
@@ -157,10 +158,14 @@ void RenderMeshManager::build_rdg(RDGBuilder& builder, RDGTextureHandle color_ta
         }
     }
 
-    if (!pbr_batches.empty() && g_buffer_pass_->is_ready() && deferred_lighting_pass_->is_ready()) {
-        g_buffer_pass_->set_per_frame_data(camera.view, camera.projection, camera.position);
-        const auto gbuffer = g_buffer_pass_->build(builder, depth_target, pbr_batches);
+    if (enable_pbr && deferred_lighting_pass_->is_ready()) {
+        std::optional<render::GBufferOutputHandles> gbuffer;
+        if (!pbr_batches.empty() && g_buffer_pass_->is_ready()) {
+            g_buffer_pass_->set_per_frame_data(camera.view, camera.projection, camera.position);
+            gbuffer = g_buffer_pass_->build(builder, depth_target, pbr_batches, existing_gbuffer);
+        }
         if (gbuffer) build_deferred_lighting(builder, color_target, *gbuffer, camera, lights);
+        else if (existing_gbuffer) build_deferred_lighting(builder, color_target, *existing_gbuffer, camera, lights);
     }
 
     if (!npr_batches.empty() && npr_forward_pass_->is_ready()) {

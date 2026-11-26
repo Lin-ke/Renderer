@@ -9,6 +9,7 @@ namespace render {
 
 struct GpuClusterFrame;
 struct GpuClusterGeometry;
+struct GBufferOutputHandles;
 
 struct GpuClusterRasterOptions {
     uint32_t software_edge_limit = 32;
@@ -19,10 +20,12 @@ class GpuClusterPass {
 public:
     bool init(RHIFormat color_format, RHIFormat depth_format);
     bool is_ready() const { return bool(resolve_.pipeline); }
+    bool supports_shading() const { return bool(indexed_textures_); }
+    bool can_shade(const DrawBatch& batch) const;
     std::shared_ptr<GpuClusterFrame> build(RDGBuilder& graph, std::span<const DrawBatch> batches,
         const Mat4& view_projection, RDGTextureHandle color, RDGTextureHandle depth, Extent2D extent,
         GpuClusterRasterOptions options = {},
-        std::optional<uint64_t> frame_id = std::nullopt);
+        std::optional<uint64_t> frame_id = std::nullopt, GBufferOutputHandles* gbuffer = nullptr);
     bool prepare(GpuClusterFrame& frame, RDGBuilder& graph, uint32_t frame_slot);
     void publish_history(const GpuClusterFrame& frame);
     void clear_geometry() { geometry_.reset(); }
@@ -36,12 +39,16 @@ private:
         RHIRootSignatureRef root;
         RHIGraphicsPipelineRef pipeline;
     };
-    Compute clear_, unpack_depth_, hi_z_, classify_, classify_lod_;
+    Compute clear_, classify_, classify_lod_;
+    Compute visibility_hi_z_, visibility_hi_z_batch_, hi_z_, hi_z_batch_;
     Compute reset_cluster_cull_work_, build_main_cluster_dispatch_, cull_deferred_clusters_, build_post_raster_dispatch_;
     Compute reset_raster_bins_, count_raster_ranges_, reserve_raster_ranges_, scatter_raster_ranges_, software_range_;
     Graphics hardware_, resolve_;
+    Graphics hardware_backface_cull_, hardware_masked_, resolve_material_;
+    RHISamplerRef material_sampler_;
+    RHIDescriptorSetRef indexed_textures_;
     std::shared_ptr<GpuClusterGeometry> geometry_;
-    std::array<std::array<RHIBufferRef, 4>, FRAMES_IN_FLIGHT> frame_buffers_;
+    std::array<std::array<RHIBufferRef, 6>, FRAMES_IN_FLIGHT> frame_buffers_;
     std::array<RHITextureRef, 2> history_textures_;
     std::optional<uint64_t> history_frame_id_;
     Extent2D history_extent_{};

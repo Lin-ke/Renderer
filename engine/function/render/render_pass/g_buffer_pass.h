@@ -121,8 +121,8 @@ public:
      * @param batches Draw batches to render
      * @return Output handles for downstream passes (e.g. DeferredLightingPass)
      */
-    std::optional<GBufferOutputHandles> build(RDGBuilder& builder, RDGTextureHandle depth_target, 
-               const std::vector<DrawBatch>& batches);
+    std::optional<GBufferOutputHandles> build(RDGBuilder& builder, RDGTextureHandle depth_target,
+               const std::vector<DrawBatch>& batches, const GBufferOutputHandles* existing_targets = nullptr);
 
     std::string_view get_name() const override { return "GBufferPass"; }
     PassType get_type() const override { return PassType::GBuffer; }
@@ -145,7 +145,8 @@ public:
     static RHIFormat get_material_emission_format() { return FORMAT_R8G8B8A8_UNORM; }
     static RHIFormat get_depth_format() { return FORMAT_D32_SFLOAT; }
     static GBufferOutputHandles create_targets(RDGBuilder& builder, Extent2D extent, RDGTextureHandle depth);
-    static void bind_targets(RDGRenderPassBuilder& pass, const GBufferOutputHandles& targets, AttachmentLoadOp depth_load);
+    static void bind_targets(RDGRenderPassBuilder& pass, const GBufferOutputHandles& targets, AttachmentLoadOp depth_load,
+        AttachmentLoadOp color_load = ATTACHMENT_LOAD_OP_CLEAR);
     static std::array<RHITextureRef, 7> fallback_textures(RenderSystem& renderer);
     static RHISamplerRef create_material_sampler();
 

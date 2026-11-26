@@ -104,7 +104,8 @@ public:
      */
     void build_rdg(RDGBuilder& builder, RDGTextureHandle color_target,
                    RDGTextureHandle depth_target, const RenderCamera& camera,
-                   const RenderLights& lights, bool enable_pbr, bool enable_npr);
+                   const RenderLights& lights, bool enable_pbr, bool enable_npr,
+                   const render::GBufferOutputHandles* existing_gbuffer = nullptr);
     void build_deferred_lighting(RDGBuilder& builder, RDGTextureHandle color_target,
         const render::GBufferOutputHandles& gbuffer, const RenderCamera& camera, const RenderLights& lights);
     

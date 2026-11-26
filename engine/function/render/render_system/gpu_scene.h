@@ -44,6 +44,9 @@ struct GpuSceneMaterial {
 };
 static_assert(sizeof(GpuSceneMaterial) == 96);
 
+bool upload_gpu_materials(std::span<const std::shared_ptr<const DrawMaterial>> materials,
+    const RHIDescriptorSetRef& indexed_textures, const RHIBufferRef& buffer);
+
 // Created from an immutable packet on Render; physical bindings are filled on Device.
 class GpuSceneFrame {
 public:

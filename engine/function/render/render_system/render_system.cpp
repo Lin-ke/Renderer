@@ -364,10 +364,10 @@ std::shared_ptr<ImDrawData> RenderSystem::build_editor_ui(Scene* scene, CameraCo
     if (gpu_driven_pass_ && gpu_driven_pass_->supports_gbuffer()) {
         ImGui::Checkbox("GPU Driven (PBR GBuffer)", &enable_gpu_driven_gbuffer_);
     }
-    if (gpu_cluster_pass_) ImGui::Checkbox("Hybrid raster (cluster colors)", &enable_gpu_clusters_);
+    if (supports_cluster_raster()) ImGui::Checkbox("Cluster hybrid raster (PBR)", &enable_gpu_clusters_);
     if (enable_gpu_clusters_) ImGui::DragFloat("Cluster LOD error (px)", &cluster_raster_options_.lod_pixel_error,
         0.05f, 0.0f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-    if (enable_gpu_clusters_ || (enable_gpu_driven_gbuffer_ && enable_depth_prepass_ && gpu_driven_pass_ && gpu_driven_pass_->supports_hi_z()))
+    if (enable_gpu_driven_gbuffer_ && enable_depth_prepass_ && gpu_driven_pass_ && gpu_driven_pass_->supports_hi_z())
         ImGui::Checkbox("Hi-Z occlusion culling", &enable_gpu_hi_z_);
     if (enable_gpu_driven_) ImGui::Checkbox("Object ID colors", &gpu_driven_debug_colors_);
 	ImGui::Checkbox("Skybox Pass", &enable_skybox_pass_);
@@ -601,9 +601,10 @@ std::optional<RenderSystem::CompiledFrame> RenderSystem::build_frame(const Rende
         .finish();
 
     std::shared_ptr<render::GpuClusterFrame> cluster_scene;
-    if (packet.gpu_clusters && packet.camera && gpu_cluster_pass_) {
+    render::GBufferOutputHandles cluster_gbuffer{};
+    if (packet.gpu_clusters && packet.pbr && packet.camera && !packet.wireframe && gpu_cluster_pass_) {
         cluster_scene = gpu_cluster_pass_->build(rdg, packet.instances, packet.camera->view * packet.camera->projection,
-            color, depth, extent, packet.cluster_raster_options, packet.frame_id);
+            color, depth, extent, packet.cluster_raster_options, packet.frame_id, &cluster_gbuffer);
     }
     std::shared_ptr<render::GpuSceneFrame> gpu_scene;
     render::GBufferOutputHandles gpu_gbuffer{};
@@ -613,7 +614,15 @@ std::optional<RenderSystem::CompiledFrame> RenderSystem::build_frame(const Rende
             depth, extent, packet.depth_prepass, gpu_gbuffer, packet.gpu_hi_z);
     }
     if (cluster_scene) {
+        const auto& camera = *packet.camera;
+        std::vector<render::DrawBatch> regular_batches;
+        for (const auto& batch : packet.instances) {
+            if (!gpu_cluster_pass_->can_shade(batch)) regular_batches.push_back(batch);
+        }
+        mesh_manager_->prepare_batches(regular_batches, &camera);
         if (custom_rdg_build_func_) custom_rdg_build_func_(rdg, packet);
+        mesh_manager_->build_rdg(rdg, color, depth, camera, packet.lights, true, packet.npr, &cluster_gbuffer);
+        if (!packet.skyboxes.empty()) skybox_pass_->build(rdg, color, depth, camera.view, camera.projection, packet.skyboxes);
     } else if (gpu_scene) {
         const auto& camera = *packet.camera;
         if (custom_rdg_build_func_) custom_rdg_build_func_(rdg, packet);

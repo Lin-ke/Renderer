@@ -31,6 +31,15 @@ void Mesh::on_save() {
 std::shared_ptr<const render::MeshClusterGeometry> Mesh::prepare_cluster_geometry() {
     std::scoped_lock lock(cluster_mutex_);
     if (!cluster_geometry_ && bone_index_.empty()) cluster_geometry_ = render::build_mesh_clusters(position_, index_);
+    if (cluster_geometry_ && cluster_geometry_->material_vertices.empty()) {
+        auto& vertices = cluster_geometry_->material_vertices;
+        vertices.resize(position_.size());
+        for (size_t i = 0; i < vertices.size(); ++i) {
+            if (i < normal_.size()) vertices[i].normal = normal_[i];
+            if (i < tex_coord_.size()) vertices[i].uv = tex_coord_[i];
+            if (i < tangent_.size()) vertices[i].tangent = tangent_[i];
+        }
+    }
     return cluster_geometry_;
 }
 

@@ -187,7 +187,7 @@ int main(int argc, char** argv) {
         profile.set_metadata("source", source_dir.string());
         profile.set_metadata("load_mode", reimport ? "import" : "native asset if available");
         profile.set_metadata("bloom", bloom_enabled ? "enabled" : "disabled");
-        profile.set_metadata("renderer", clusters ? "Cluster hybrid raster" : gpu_driven_gbuffer ? "GPU Driven PBR GBuffer requested" :
+        profile.set_metadata("renderer", clusters ? "Cluster hybrid raster + PBR" : gpu_driven_gbuffer ? "GPU Driven PBR GBuffer requested" :
             gpu_driven ? "GPU Driven object ID colors" : "deferred PBR");
         if (clusters) profile.set_metadata("occlusion", "temporal two-pass Hi-Z");
         else if (hi_z) profile.set_metadata("occlusion", "same-frame Hi-Z requested");
@@ -225,7 +225,7 @@ int main(int argc, char** argv) {
     const bool can_save_scene = !packed || std::filesystem::exists(loose_scene_path);
     auto* renderer = EngineContext::render_system();
     if (clusters && !renderer->supports_cluster_raster()) {
-        std::fprintf(stderr, "Cluster rasterization requires working SM 6.6 int64 buffer atomics in compute and pixel shaders.\n");
+        std::fprintf(stderr, "Cluster PBR requires SM 6.6 buffer int64 atomics and directly indexed textures.\n");
         EngineContext::exit();
         return 1;
     }
@@ -242,6 +242,7 @@ int main(int argc, char** argv) {
         profile.set_metadata("cluster_hardware_depth", "D32");
         profile.set_metadata("cluster_hardware_order", "depth and coverage buckets");
         profile.set_metadata("cluster_binning", "Main sorted ranges, Post append");
+        profile.set_metadata("cluster_material_shading", "fullscreen graphics");
         profile.set_metadata("cluster_software_edge_limit", std::to_string(raster_options.software_edge_limit));
     }
 
