@@ -15,6 +15,26 @@ RHICommandListRef commands(bool bypass = true) {
 }
 }
 
+TEST_CASE("RDG buffer pool preserves the stride of reused vertex streams", "[rdg][rdg_compile][dx12]") {
+    test_utils::TestContext::reset();
+    RDGBufferPool pool;
+    const RHIBufferInfo ranges{.size = 256, .stride = 2 * sizeof(uint32_t),
+        .type = RESOURCE_TYPE_BUFFER | RESOURCE_TYPE_RW_BUFFER | RESOURCE_TYPE_VERTEX_BUFFER};
+    auto instance_ids = ranges;
+    instance_ids.stride = sizeof(uint32_t);
+    const auto range_stream = pool.allocate(ranges);
+    REQUIRE(range_stream.buffer);
+    pool.release(range_stream);
+
+    const auto id_stream = pool.allocate(instance_ids);
+    REQUIRE(id_stream.buffer);
+    CHECK(id_stream.buffer != range_stream.buffer);
+    CHECK(id_stream.buffer->get_info().stride == instance_ids.stride);
+    CHECK(pool.allocate(ranges).buffer == range_stream.buffer);
+    pool.clear();
+    test_utils::TestContext::reset();
+}
+
 TEST_CASE("Compiled RDG binds an external texture before recording", "[rdg][rdg_compile]") {
     test_utils::TestContext::reset();
     {

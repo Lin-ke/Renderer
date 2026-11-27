@@ -365,8 +365,13 @@ std::shared_ptr<ImDrawData> RenderSystem::build_editor_ui(Scene* scene, CameraCo
         ImGui::Checkbox("GPU Driven (PBR GBuffer)", &enable_gpu_driven_gbuffer_);
     }
     if (supports_cluster_raster()) ImGui::Checkbox("Cluster hybrid raster (PBR)", &enable_gpu_clusters_);
-    if (enable_gpu_clusters_) ImGui::DragFloat("Cluster LOD error (px)", &cluster_raster_options_.lod_pixel_error,
-        0.05f, 0.0f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+    if (enable_gpu_clusters_) {
+        ImGui::DragFloat("Cluster LOD error (px)", &cluster_raster_options_.lod_pixel_error,
+            0.05f, 0.0f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::Checkbox("Cluster packed attributes", &cluster_raster_options_.packed_material_vertices);
+        ImGui::Checkbox("Cluster software VRS", &cluster_raster_options_.software_vrs);
+        ImGui::Checkbox("Cluster hardware triangle bins", &cluster_raster_options_.hardware_triangle_bins);
+    }
     if (enable_gpu_driven_gbuffer_ && enable_depth_prepass_ && gpu_driven_pass_ && gpu_driven_pass_->supports_hi_z())
         ImGui::Checkbox("Hi-Z occlusion culling", &enable_gpu_hi_z_);
     if (enable_gpu_driven_) ImGui::Checkbox("Object ID colors", &gpu_driven_debug_colors_);
@@ -592,13 +597,6 @@ std::optional<RenderSystem::CompiledFrame> RenderSystem::build_frame(const Rende
             .format(back_buffer_info_.format).allow_render_target().finish();
     }
     const auto depth = rdg.create_texture("Depth").import(depth_texture_, RESOURCE_STATE_COMMON).finish();
-    rdg.create_render_pass("ClearPass")
-        .color(0, color, ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, Color4{0.0f, 0.0f, 0.0f, 1.0f})
-        .execute([extent](RDGPassContext context) {
-            context.command->set_viewport({0, 0}, {extent.width, extent.height});
-            context.command->set_scissor({0, 0}, {extent.width, extent.height});
-        })
-        .finish();
 
     std::shared_ptr<render::GpuClusterFrame> cluster_scene;
     render::GBufferOutputHandles cluster_gbuffer{};
@@ -612,6 +610,15 @@ std::optional<RenderSystem::CompiledFrame> RenderSystem::build_frame(const Rende
         const auto& camera = *packet.camera;
         gpu_scene = gpu_driven_pass_->build_gbuffer(rdg, packet.instances, camera.view, camera.projection,
             depth, extent, packet.depth_prepass, gpu_gbuffer, packet.gpu_hi_z);
+    }
+    if (!cluster_scene && !gpu_scene) {
+        rdg.create_render_pass("ClearPass")
+            .color(0, color, ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, Color4{0.0f, 0.0f, 0.0f, 1.0f})
+            .execute([extent](RDGPassContext context) {
+                context.command->set_viewport({0, 0}, {extent.width, extent.height});
+                context.command->set_scissor({0, 0}, {extent.width, extent.height});
+            })
+            .finish();
     }
     if (cluster_scene) {
         const auto& camera = *packet.camera;

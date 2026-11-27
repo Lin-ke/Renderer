@@ -28,6 +28,7 @@ public:
     void add_pass(RDGPassNodeRef pass);
     void add_buffer(RDGBufferNodeRef buffer);
     void add_texture(RDGTextureNodeRef texture);
+    void alias_texture(std::string name, RDGTextureNodeRef texture) { textures_[std::move(name)] = std::move(texture); }
 
     void clear() {
         passes_.clear();

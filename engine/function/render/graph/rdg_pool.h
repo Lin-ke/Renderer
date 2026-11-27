@@ -17,14 +17,17 @@ public:
     };
 
     struct Key {
-        Key(const RHIBufferInfo& info) : memory_usage(info.memory_usage), type(info.type), creation_flag(info.creation_flag) {}
+        Key(const RHIBufferInfo& info) : memory_usage(info.memory_usage), type(info.type),
+            creation_flag(info.creation_flag), stride(info.stride) {}
 
         MemoryUsage memory_usage;
         ResourceType type;
         BufferCreationFlags creation_flag;
+        uint32_t stride;
 
         friend bool operator==(const Key& a, const Key& b) {
-            return a.memory_usage == b.memory_usage && a.type == b.type && a.creation_flag == b.creation_flag;
+            return a.memory_usage == b.memory_usage && a.type == b.type && a.creation_flag == b.creation_flag &&
+                a.stride == b.stride;
         }
 
         struct Hash {

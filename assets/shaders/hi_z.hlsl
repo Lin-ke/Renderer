@@ -20,6 +20,24 @@ void ReduceHiZCS(uint3 thread : SV_DispatchThreadID) {
 }
 
 [numthreads(8, 8, 1)]
+void ReduceHiZ2CS(uint3 thread : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint index : SV_GroupIndex) {
+    uint2 input_size, output_size;
+    source_depth.GetDimensions(input_size.x, input_size.y);
+    target_depth.GetDimensions(output_size.x, output_size.y);
+    const float depth = reduce_depth(min(thread.xy, output_size - 1), input_size);
+    write_hi_z_batch2(thread.xy, local.xy, index, output_size, depth);
+}
+
+[numthreads(8, 8, 1)]
+void ReduceHiZ3CS(uint3 thread : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint index : SV_GroupIndex) {
+    uint2 input_size, output_size;
+    source_depth.GetDimensions(input_size.x, input_size.y);
+    target_depth.GetDimensions(output_size.x, output_size.y);
+    const float depth = reduce_depth(min(thread.xy, output_size - 1), input_size);
+    write_hi_z_batch3(thread.xy, local.xy, index, output_size, depth);
+}
+
+[numthreads(8, 8, 1)]
 void ReduceHiZ4CS(uint3 thread : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uint index : SV_GroupIndex) {
     uint2 input_size, output_size;
     source_depth.GetDimensions(input_size.x, input_size.y);

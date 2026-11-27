@@ -360,7 +360,7 @@ void DeferredLightingPass::build(RDGBuilder& builder, RDGTextureHandle color_tar
     auto rp_builder = builder.create_render_pass("DeferredLighting_Pass")
         .root_signature(root_signature_)
         .descriptor_set(0, descriptor_set_)
-        .color(0, color_target, ATTACHMENT_LOAD_OP_LOAD, ATTACHMENT_STORE_OP_STORE)
+        .color(0, color_target, ATTACHMENT_LOAD_OP_DONT_CARE, ATTACHMENT_STORE_OP_STORE)
         .read(0, 0, 0, gbuffer.albedo_ao)
         .read(0, 1, 0, gbuffer.normal_roughness)
         .read(0, 2, 0, gbuffer.material_emission)
@@ -375,8 +375,8 @@ void DeferredLightingPass::build(RDGBuilder& builder, RDGTextureHandle color_tar
         cmd->set_scissor({0, 0}, {extent.width, extent.height});
         cmd->set_graphics_pipeline(pipeline_);
         
-        // Bind sampler for GBuffer textures
-        if (gbuffer_sampler_) {
+        // Bind sampler for GBuffer textures if reflected
+        if (gbuffer_sampler_ && root_signature_->get_info().find_entry(0, 0, RESOURCE_TYPE_SAMPLER)) {
             descriptor_set_->write_sampler(0, gbuffer_sampler_);
         }
         

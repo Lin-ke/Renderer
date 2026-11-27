@@ -144,7 +144,8 @@ public:
     static RHIFormat get_normal_roughness_format() { return FORMAT_R8G8B8A8_UNORM; }
     static RHIFormat get_material_emission_format() { return FORMAT_R8G8B8A8_UNORM; }
     static RHIFormat get_depth_format() { return FORMAT_D32_SFLOAT; }
-    static GBufferOutputHandles create_targets(RDGBuilder& builder, Extent2D extent, RDGTextureHandle depth);
+    static GBufferOutputHandles create_targets(RDGBuilder& builder, Extent2D extent, RDGTextureHandle depth,
+        bool allow_storage = false);
     static void bind_targets(RDGRenderPassBuilder& pass, const GBufferOutputHandles& targets, AttachmentLoadOp depth_load,
         AttachmentLoadOp color_load = ATTACHMENT_LOAD_OP_CLEAR);
     static std::array<RHITextureRef, 7> fallback_textures(RenderSystem& renderer);

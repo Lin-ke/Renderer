@@ -30,6 +30,16 @@ xmake run sun_temple game/assets/sun_temple/source --clusters --benchmark --fram
 
 稳态统计排除前 30 帧。报告记录 Main 分桶、Post 复查和列表生成、两阶段软硬光栅及 Pipeline Statistics。双面 Masked 硬光栅、逐像素材质 Resolve、常规 GBuffer 补画和延迟光照分别计时。对比这些 Pass 时固定视角、分辨率、LOD 误差和软光栅阈值。固定相机的 Post 光栅可能为空，可用相机移动场景验证补画和负载变化。
 
+`--cluster-packed-attributes` 和 `--cluster-software-vrs` 默认关闭，可以分别启用或组合，用同一视角采集四组数据。紧凑属性将 Cluster 顶点材质属性从 36 字节降到 16 字节。法线和切线向量使用 10 位有符号归一化分量，UV 保留 FP32，Masked 光栅使用同一套 UV。RDG 中的 `ClusterPackedMaterialVertices` 表示当前帧已使用紧凑属性。
+
+`--cluster-hardware-triangle-bins` 给 Main 不透明硬光栅增加 `32 / 64 / 96 / 124` 三角形容量档，默认关闭。深度和覆盖率作为排序主键。GPU 为非空桶生成间接绘制命令，通过实例顶点流选择对应的 Cluster 范围。A/B 时对比 `ClusterHardwareRasterMain` 的 `vertex_invocations`，把 Main 的 Reset、Count、Reserve、Scatter 计入分桶成本。
+
+`--capture-raster-bins <path-prefix>` 启用三角形容量分桶，并导出 `<path-prefix>.cursors` 和 `<path-prefix>.draws`。默认采集第 3 帧，帧数不足时采集最后一帧。两个文件分别保存 Main 列表填充后的分桶游标和原始间接绘制参数，可按非空桶顺序对应 PIX 中同一个 `ExecuteIndirect` 的子绘制。文件使用小端 32 位整数。采集额外执行 GPU 拷贝，计时对照使用普通基准。
+
+`--cluster-cpu-frustum` 启用 CPU 实例视锥粗剔除。它把实例的剔除结果写入现有候选标志，保留候选索引和批次布局。GPU 分类跳过被标记候选的 LOD、视锥和 Hi-Z 工作，分类派发线程数依然按原始候选数计算。Profile 记录第 73 帧的剔除实例数和候选数。`--camera-sweep` 让样例相机以初始 yaw 为中心左右转动 15°，周期为 120 帧，便于重复比较动态视角。
+
+软件 VRS 面向静止相机和静态材质纹理。相机、Cluster 几何与实例、材质绑定或光栅选项变化后先逐像素求值，再生成分级图。分类只合并同一三角形内、各 GBuffer 通道相差不超过 2 个 8 位量化级的像素，支持横向两像素、纵向两像素和 2×2 合并。静止帧复用分类结果，代表像素在图形 shader 中求值并写入对应的 GBuffer 像素，深度和可见性保持逐像素。计时比较时把 `ClusterShadeVrsGBuffer` 和 `ClusterClassifyVrsRates` 相加，与 `ClusterResolveGBuffer` 比较。`--capture-visibility` 同时输出 `.rates` 文件，每个 2×2 像素块一个小端 `uint32`，低 8 位按左上、右上、左下、右下的顺序存放四个 2 位代表像素索引。
+
 Sun Temple 的 `StartupToFirstFrame` 从引擎初始化开始计到首帧 GPU 完成且 Present 返回，包含 `EngineInit`、`AssetIndex` 和 `LoadScene`。`FirstFrameReady` 从场景加载开始计到同一个首帧里程碑。首帧只等待一次，后续帧保持异步。`LoadScene` 是加载调用的墙钟时间，可能包含同步上传。其后显式 flush 剩余上传，再采集 `SceneLoaded`。比较端到端时间时直接使用 `StartupToFirstFrame`。
 
 `DX12ImmediateSubmit` 记录有命令时的 immediate 提交，空的 `submit_pending()` 调用不计入。`DX12SubmissionSlotWait` 记录复用临时资源区间时遇到未完成 fence 的等待。比较上传批次时，在 `LoadScene` 的 operation 中查看提交次数和等待耗时。

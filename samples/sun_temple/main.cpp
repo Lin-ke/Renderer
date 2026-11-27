@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <numbers>
 #include <numeric>
 #include <string>
 #include <string_view>
@@ -55,21 +56,37 @@ void sample_memory(const char* name) {
     });
 }
 
-bool capture_cluster_visibility(RDGBuilder& graph, RHIBufferRef& output) {
-    auto visibility = graph.get_buffer("ClusterSharedVisibility");
-    auto* node = dynamic_cast<RDGBufferNode*>(graph.get_graph()->GetNode(visibility.id()));
+bool capture_cluster_buffer(RDGBuilder& graph, const char* source_name, const char* readback_name,
+                            const char* pass_name, RHIBufferRef& output) {
+    auto source = graph.get_buffer(source_name);
+    auto* node = dynamic_cast<RDGBufferNode*>(graph.get_graph()->GetNode(source.id()));
     if (!node) return false;
     const uint64_t bytes = node->get_info().size;
-    const auto readback = graph.create_buffer("ClusterVisibilityCapture").size(bytes)
+    const auto readback = graph.create_buffer(readback_name).size(bytes)
         .memory_usage(MEMORY_USAGE_GPU_TO_CPU).finish();
-    graph.create_copy_pass("CaptureClusterVisibility").read_buffer(visibility).write_buffer(readback)
-        .execute([visibility, readback, bytes](RDGPassContext ctx) {
-            ctx.command->copy_buffer(ctx.builder->resolve(visibility), 0, ctx.builder->resolve(readback), 0, bytes);
+    graph.create_copy_pass(pass_name).read_buffer(source).write_buffer(readback)
+        .execute([source, readback, bytes](RDGPassContext ctx) {
+            ctx.command->copy_buffer(ctx.builder->resolve(source), 0, ctx.builder->resolve(readback), 0, bytes);
         }).finish();
     return graph.extract_buffer(readback, output);
 }
 
-bool write_cluster_visibility(const std::filesystem::path& path, const RHIBufferRef& readback) {
+bool capture_vrs_rates(RDGBuilder& graph, RHIBufferRef& output) {
+    auto rates = graph.get_texture("ClusterVrsRates");
+    auto* node = dynamic_cast<RDGTextureNode*>(graph.get_graph()->GetNode(rates.id()));
+    if (!node) return true;
+    const auto extent = node->get_info().extent;
+    const auto readback = graph.create_buffer("ClusterVrsRateCapture")
+        .size(uint64_t(extent.width) * extent.height * sizeof(uint32_t)).memory_usage(MEMORY_USAGE_GPU_TO_CPU).finish();
+    const TextureSubresourceLayers layers{TEXTURE_ASPECT_COLOR, 0, 0, 1};
+    graph.create_copy_pass("CaptureClusterVrsRates").from(rates, layers).write_buffer(readback)
+        .execute([rates, readback, layers](RDGPassContext ctx) {
+            ctx.command->copy_texture_to_buffer(ctx.builder->resolve(rates), layers, ctx.builder->resolve(readback), 0);
+        }).finish();
+    return graph.extract_buffer(readback, output);
+}
+
+bool write_captured_buffer(const std::filesystem::path& path, const RHIBufferRef& readback) {
     if (!readback) return false;
     std::error_code error;
     if (const auto parent = path.parent_path(); !parent.empty()) std::filesystem::create_directories(parent, error);
@@ -88,7 +105,7 @@ bool write_cluster_visibility(const std::filesystem::path& path, const RHIBuffer
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::puts("Usage: xmake run sun_temple <source-directory> [--project <directory>] [--reimport] [--cook] [--loose] [--capture <png-path>] [--capture-visibility <bin-path>] [--frames N] [--benchmark] [--benchmark-lite] [--profile] [--profile-probes] [--profile-output <json-path>] [--bloom] [--gpu-driven] [--gpu-driven-gbuffer] [--clusters] [--cluster-lod pixels] [--hiz] [--software-edge-limit N] [--verbose]");
+        std::puts("Usage: xmake run sun_temple <source-directory> [--project <directory>] [--reimport] [--cook] [--loose] [--capture <png-path>] [--capture-visibility <bin-path>] [--capture-raster-bins <path-prefix>] [--frames N] [--benchmark] [--benchmark-lite] [--camera-sweep] [--profile] [--profile-probes] [--profile-output <json-path>] [--bloom] [--gpu-driven] [--gpu-driven-gbuffer] [--clusters] [--cluster-lod pixels] [--cluster-packed-attributes] [--cluster-software-vrs] [--cluster-hardware-triangle-bins] [--cluster-cpu-frustum] [--hiz] [--software-edge-limit N] [--verbose]");
         return 1;
     }
     std::filesystem::path source_dir = argv[1];
@@ -107,9 +124,11 @@ int main(int argc, char** argv) {
     bool gpu_driven_gbuffer = false;
     bool hi_z = false;
     bool clusters = false;
+    bool camera_sweep = false;
     render::GpuClusterRasterOptions raster_options;
     std::string capture_path;
     std::filesystem::path visibility_path;
+    std::filesystem::path raster_bins_path;
     int max_frames = 0;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -120,6 +139,7 @@ int main(int argc, char** argv) {
         else if (arg == "--verbose") verbose = true;
         else if (arg == "--benchmark") benchmark_enabled = true;
         else if (arg == "--benchmark-lite") benchmark_lite = true;
+        else if (arg == "--camera-sweep") camera_sweep = true;
         else if (arg == "--profile") profile_enabled = true;
         else if (arg == "--profile-probes") { profile_enabled = true; profile_probes = true; }
         else if (arg == "--profile-output" && i + 1 < argc) { profile_enabled = true; profile_path = argv[++i]; }
@@ -128,6 +148,10 @@ int main(int argc, char** argv) {
         else if (arg == "--gpu-driven-gbuffer") gpu_driven_gbuffer = true;
         else if (arg == "--hiz") { gpu_driven_gbuffer = true; hi_z = true; }
         else if (arg == "--clusters") clusters = true;
+        else if (arg == "--cluster-packed-attributes") { raster_options.packed_material_vertices = true; clusters = true; }
+        else if (arg == "--cluster-software-vrs") { raster_options.software_vrs = true; clusters = true; }
+        else if (arg == "--cluster-hardware-triangle-bins") { raster_options.hardware_triangle_bins = true; clusters = true; }
+        else if (arg == "--cluster-cpu-frustum") { raster_options.cpu_instance_frustum = true; clusters = true; }
         else if (arg == "--cluster-lod" && i + 1 < argc) {
             const std::string_view value = argv[++i];
             const auto end = value.data() + value.size();
@@ -152,11 +176,17 @@ int main(int argc, char** argv) {
         }
         else if (arg == "--capture" && i + 1 < argc) capture_path = argv[++i];
         else if (arg == "--capture-visibility" && i + 1 < argc) visibility_path = argv[++i];
+        else if (arg == "--capture-raster-bins" && i + 1 < argc) raster_bins_path = argv[++i];
         else if (arg == "--frames" && i + 1 < argc) max_frames = std::atoi(argv[++i]);
         else { std::printf("Unknown/incomplete argument: %s\n", argv[i]); return 1; }
     }
     if (max_frames < 0) { std::puts("Frame count must be positive"); return 1; }
     if (!visibility_path.empty()) clusters = true;
+    if (!raster_bins_path.empty()) {
+        raster_options.hardware_triangle_bins = true;
+        clusters = true;
+    }
+    const bool capture_cluster_buffers = !visibility_path.empty() || !raster_bins_path.empty();
     profile_enabled |= benchmark_enabled;
     if ((profile_enabled || benchmark_lite) && max_frames == 0) max_frames = profile_probes ? 40 : benchmark_warmup + 300;
     if ((benchmark_enabled || benchmark_lite) && max_frames <= benchmark_warmup) {
@@ -180,7 +210,7 @@ int main(int argc, char** argv) {
     }
     mode.set(EngineContext::StartMode::Window);
     mode.set(EngineContext::StartMode::Render);
-    if (!capture_path.empty() || !visibility_path.empty()) mode.set(EngineContext::StartMode::HiddenWindow);
+    if (!capture_path.empty() || capture_cluster_buffers) mode.set(EngineContext::StartMode::HiddenWindow);
     auto& profile = ProfileSession::instance();
     if (profile_enabled && !profile.begin("SunTemple")) return 1;
     if (profile_enabled) {
@@ -192,6 +222,7 @@ int main(int argc, char** argv) {
         if (clusters) profile.set_metadata("occlusion", "temporal two-pass Hi-Z");
         else if (hi_z) profile.set_metadata("occlusion", "same-frame Hi-Z requested");
         profile.set_metadata("resolution", "1280x720");
+        profile.set_metadata("camera_sweep", camera_sweep ? "yaw ±15 degrees, period 120 frames" : "disabled");
         profile.set_metadata("threading", "Game / Render / Device");
 #ifdef _DEBUG_
         profile.set_metadata("build", "debug");
@@ -241,18 +272,35 @@ int main(int argc, char** argv) {
         profile.set_metadata("cluster_lod_pixel_error", std::to_string(raster_options.lod_pixel_error));
         profile.set_metadata("cluster_hardware_depth", "D32");
         profile.set_metadata("cluster_hardware_order", "depth and coverage buckets");
+        profile.set_metadata("cluster_hardware_triangle_bins", raster_options.hardware_triangle_bins ? "32/64/96/124 requested" : "124");
+        profile.set_metadata("cluster_cpu_frustum", raster_options.cpu_instance_frustum ? "requested" : "disabled");
         profile.set_metadata("cluster_binning", "Main sorted ranges, Post append");
-        profile.set_metadata("cluster_material_shading", "fullscreen graphics");
+        profile.set_metadata("cluster_material_shading", raster_options.software_vrs ? "software VRS requested" : "fullscreen graphics");
+        profile.set_metadata("cluster_material_vertices", raster_options.packed_material_vertices ? "packed requested" : "FP32");
         profile.set_metadata("cluster_software_edge_limit", std::to_string(raster_options.software_edge_limit));
     }
 
-    RHIBufferRef visibility_readback;
+    RHIBufferRef visibility_readback, vrs_rate_readback, raster_bin_cursors_readback, raster_draws_readback;
     std::atomic_bool visibility_capture_ok{true};
-    if (!visibility_path.empty()) {
-        const uint64_t visibility_frame = max_frames > 0 && max_frames < 3 ? uint64_t(max_frames - 1) : 2;
-        renderer->set_custom_rdg_build_func([&, visibility_frame](RDGBuilder& graph, const RenderPacket& packet) {
-            if (packet.frame_id == visibility_frame && !capture_cluster_visibility(graph, visibility_readback))
-                visibility_capture_ok = false;
+    std::atomic_bool raster_bins_capture_ok{true};
+    if (capture_cluster_buffers) {
+        const uint64_t capture_frame = max_frames > 0 && max_frames < 3 ? uint64_t(max_frames - 1) : 2;
+        renderer->set_custom_rdg_build_func([&, capture_frame](RDGBuilder& graph, const RenderPacket& packet) {
+            if (packet.frame_id != capture_frame) return;
+            if (!visibility_path.empty()) {
+                visibility_capture_ok = capture_cluster_buffer(graph, "ClusterSharedVisibility", "ClusterVisibilityCapture",
+                    "CaptureClusterVisibility", visibility_readback) &&
+                    (!raster_options.software_vrs || capture_vrs_rates(graph, vrs_rate_readback));
+            }
+            if (!raster_bins_path.empty()) {
+                auto ranges = graph.get_buffer("ClusterHardwareRangesMain");
+                auto* node = dynamic_cast<RDGBufferNode*>(graph.get_graph()->GetNode(ranges.id()));
+                raster_bins_capture_ok = node && (node->get_info().type & RESOURCE_TYPE_VERTEX_BUFFER) &&
+                    capture_cluster_buffer(graph, "ClusterRasterBinCursorsMain", "ClusterRasterBinCursorCapture",
+                        "CaptureClusterRasterBinCursors", raster_bin_cursors_readback) &&
+                    capture_cluster_buffer(graph, "ClusterHardwareDrawMain", "ClusterRasterDrawCapture",
+                        "CaptureClusterRasterDraws", raster_draws_readback);
+            }
         });
     }
 
@@ -300,6 +348,14 @@ int main(int argc, char** argv) {
             EngineContext::world()->set_active_scene(scene, sun_temple::scene_path);
             auto* camera = scene->get_camera();
             if (camera) camera->set_input_smoothing(0.06f);
+            auto* sweep_entity = camera_sweep && camera ? camera->get_owner() : nullptr;
+            auto* sweep_transform = sweep_entity ? sweep_entity->get_component<TransformComponent>() : nullptr;
+            const Vec3 sweep_rotation = sweep_transform ? sweep_transform->transform.get_euler_angle() : Vec3::Zero();
+            if (sweep_transform) camera->set_external_control(true);
+            if (camera_sweep && !sweep_transform) {
+                std::fputs("Camera sweep requires a camera transform.\n", stderr);
+                result = 1;
+            }
             renderer->get_mesh_manager()->set_active_camera(camera);
             auto last = std::chrono::steady_clock::now();
             int frames = 0;
@@ -307,7 +363,7 @@ int main(int argc, char** argv) {
             bool captured = false;
             renderer->take_profile_frame_stats();
             auto& cpu_profiler = CpuProfiler::instance();
-            while (true) {
+            while (!camera_sweep || sweep_transform) {
                 if (profile_enabled) cpu_profiler.begin_frame();
                 if (!EngineContext::window()->process_messages()) break;
                 const auto now = std::chrono::steady_clock::now();
@@ -316,6 +372,10 @@ int main(int argc, char** argv) {
                 Input::get_instance().tick();
                 if (can_save_scene && Input::get_instance().is_key_down(Key::LeftControl) && Input::get_instance().is_key_pressed(Key::S)) {
                     EngineContext::world()->save_active_scene();
+                }
+                if (sweep_transform) {
+                    const float phase = float(frames % 120) * (2.0f * std::numbers::pi_v<float> / 120.0f);
+                    sweep_transform->transform.set_rotation(sweep_rotation + Vec3(0.0f, 15.0f * std::sin(phase), 0.0f));
                 }
                 EngineContext::world()->tick(delta_time);
                 if (!EngineContext::render_frame()) { result = 1; break; }
@@ -346,17 +406,40 @@ int main(int argc, char** argv) {
                     std::printf("Sun Temple screenshot %s: %s\n", captured ? "saved" : "failed", capture_path.c_str());
                     if (max_frames == 0) break;
                 }
-                if (!visibility_path.empty() && frames == 3 && max_frames == 0) break;
+                if (capture_cluster_buffers && frames == 3 && max_frames == 0) break;
                 if (max_frames > 0 && frames >= max_frames) break;
             }
             if (!capture_path.empty() && !captured) result = 1;
             if (!EngineContext::wait_for_render()) result = 1;
             if (!visibility_path.empty()) {
                 bool saved = false;
-                if (visibility_capture_ok)
-                    EngineContext::run_device_task([&] { saved = write_cluster_visibility(visibility_path, visibility_readback); });
+                if (visibility_capture_ok) {
+                    EngineContext::run_device_task([&] {
+                        saved = write_captured_buffer(visibility_path, visibility_readback);
+                        if (saved && vrs_rate_readback) {
+                            auto rate_path = visibility_path;
+                            rate_path += ".rates";
+                            saved = write_captured_buffer(rate_path, vrs_rate_readback);
+                        }
+                    });
+                }
                 if (!saved) result = 1;
                 std::printf("Sun Temple visibility %s: %s\n", saved ? "saved" : "failed", visibility_path.string().c_str());
+            }
+            if (!raster_bins_path.empty()) {
+                bool saved = false;
+                if (raster_bins_capture_ok) {
+                    EngineContext::run_device_task([&] {
+                        auto cursors_path = raster_bins_path;
+                        cursors_path += ".cursors";
+                        auto draws_path = raster_bins_path;
+                        draws_path += ".draws";
+                        saved = write_captured_buffer(cursors_path, raster_bin_cursors_readback) &&
+                            write_captured_buffer(draws_path, raster_draws_readback);
+                    });
+                }
+                if (!saved) result = 1;
+                std::printf("Sun Temple raster bins %s: %s\n", saved ? "saved" : "failed", raster_bins_path.string().c_str());
             }
             if (benchmark_start && frames > benchmark_warmup) {
                 const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - *benchmark_start).count();
@@ -372,9 +455,14 @@ int main(int argc, char** argv) {
             EngineContext::world()->set_active_scene(nullptr);
         }
     }
-    if (!visibility_path.empty()) {
+    if (capture_cluster_buffers) {
         renderer->clear_custom_rdg_build_func();
-        EngineContext::run_device_task([&] { visibility_readback.reset(); });
+        EngineContext::run_device_task([&] {
+            visibility_readback.reset();
+            vrs_rate_readback.reset();
+            raster_bin_cursors_readback.reset();
+            raster_draws_readback.reset();
+        });
     }
     EngineContext::exit();
     if (profile_enabled) {

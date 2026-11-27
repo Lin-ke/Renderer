@@ -142,7 +142,7 @@ RHISamplerRef GBufferPass::create_material_sampler() {
     info.address_mode_u = ADDRESS_MODE_REPEAT;
     info.address_mode_v = ADDRESS_MODE_REPEAT;
     info.address_mode_w = ADDRESS_MODE_REPEAT;
-    info.max_anisotropy = 16.0f;
+    info.max_anisotropy = 4.0f;
     return backend->create_sampler(info);
 }
 
@@ -223,10 +223,12 @@ void GBufferPass::build(RDGBuilder& builder) {
     // Default build does nothing - use the explicit batches version
 }
 
-GBufferOutputHandles GBufferPass::create_targets(RDGBuilder& builder, Extent2D extent, RDGTextureHandle depth) {
+GBufferOutputHandles GBufferPass::create_targets(RDGBuilder& builder, Extent2D extent, RDGTextureHandle depth, bool allow_storage) {
     const Extent3D tex_extent{extent.width, extent.height, 1};
     const auto create = [&](const char* name, RHIFormat format) {
-        return builder.create_texture(name).extent(tex_extent).format(format).allow_render_target().finish();
+        auto texture = builder.create_texture(name).extent(tex_extent).format(format).allow_render_target();
+        if (allow_storage) texture.allow_read_write();
+        return texture.finish();
     };
     return {
         create("GBuffer_AlbedoAO", get_albedo_ao_format()),

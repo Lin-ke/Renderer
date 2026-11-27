@@ -10,6 +10,7 @@
 #include "engine/main/engine_context.h"
 #include <algorithm>
 #include <bit>
+#include <catch2/generators/catch_generators.hpp>
 #include <cereal/archives/binary.hpp>
 #include <cmath>
 #include <sstream>
@@ -43,6 +44,8 @@ Pixel cluster_color(uint32_t id) {
 }
 
 TEST_CASE("Hardware and software clusters share visibility and stay stable under Hi-Z during camera motion", "[render][gpu_clusters][dx12]") {
+    const bool cpu_instance_frustum = GENERATE(false, true);
+    CAPTURE(cpu_instance_frustum);
     test_utils::TestContext::reset();
     auto backend = EngineContext::rhi();
     if (!backend->supports_int64_buffer_atomics()) SKIP("Shader Model 6.6 buffer int64 atomics required");
@@ -77,7 +80,7 @@ TEST_CASE("Hardware and software clusters share visibility and stay stable under
     std::vector<render::DrawBatch> batches{{.cluster_geometry = front_geometry}, {.cluster_geometry = cooked_geometry},
         {.model_matrix = detail_model, .cluster_geometry = detail_geometry}};
     auto outside_model = Mat4::Identity();
-    outside_model.m[3][0] = 30.0f;
+    outside_model.m[3][0] = 3.0f;
     batches.push_back({.model_matrix = outside_model, .cluster_geometry = front_geometry});
     batches.push_back({.cluster_geometry = coplanar_geometry});
     for (uint32_t i = 0; i < batches.size(); ++i) batches[i].object_id = i + 1;
@@ -107,7 +110,8 @@ TEST_CASE("Hardware and software clusters share visibility and stay stable under
             .format(FORMAT_R8G8B8A8_UNORM).allow_render_target().finish();
         const auto depth = graph.create_texture("TemporalDepth").extent({extent.width, extent.height, 1})
             .format(FORMAT_D32_SFLOAT).allow_depth_stencil().finish();
-        const auto frame = pass.build(graph, batches, view * projection, color, depth, extent, {}, frame_id);
+        const auto frame = pass.build(graph, batches, view * projection, color, depth, extent,
+            {.cpu_instance_frustum = cpu_instance_frustum}, frame_id);
         REQUIRE(frame);
         RHITextureRef output;
         REQUIRE(graph.extract_texture(color, output));
@@ -154,6 +158,7 @@ TEST_CASE("Hardware and software clusters share visibility and stay stable under
         images[sample] = std::move(pixels);
         const auto* values = static_cast<const uint32_t*>(readback->map());
         REQUIRE(values);
+        CHECK(values[detail_id + 1] == (moved ? 1u : 0u));
         const auto visible_main = uint32_t(std::count(values, values + count, 1u));
         const auto visible_post = uint32_t(std::count(values, values + count, 2u));
         const auto rejected = uint32_t(std::count(values, values + count, 3u));
@@ -187,6 +192,8 @@ TEST_CASE("Hardware and software clusters share visibility and stay stable under
     CHECK(pixel(0, 64, 63) == cluster_color(0));
     CHECK(pixel(0, 77, 53) == cluster_color(detail_id));
     CHECK(pixel(1, 26, 63) == cluster_color(0));
+    CHECK(pixel(0, 112, 63) == Pixel{0, 0, 0, 255});
+    CHECK(pixel(1, 112, 63) == cluster_color(0));
     const auto revealed = pixel(1, 49, 63);
     bool rear_cluster_visible = false;
     for (uint32_t id = 1; id < detail_id; ++id) rear_cluster_visible |= revealed == cluster_color(id);
@@ -201,6 +208,8 @@ TEST_CASE("Hardware and software clusters share visibility and stay stable under
 }
 
 TEST_CASE("Cluster hardware indirect draws prioritize near depth then screen coverage", "[render][gpu_clusters][dx12]") {
+    const bool binned = GENERATE(false, true);
+    CAPTURE(binned);
     test_utils::TestContext::reset();
     auto backend = EngineContext::rhi();
     if (!backend->supports_int64_buffer_atomics()) SKIP("Shader Model 6.6 buffer int64 atomics required");
@@ -210,9 +219,9 @@ TEST_CASE("Cluster hardware indirect draws prioritize near depth then screen cov
     auto near_right = Mat4::Identity();
     near_right.m[3][0] = 1.32f;
     const std::array batches{
-        render::DrawBatch{.model_matrix = far_left, .cluster_geometry = plane(1.55f, 5.0f, 1)->prepare_cluster_geometry()},
-        render::DrawBatch{.cluster_geometry = plane(0.8f, 2.0f, 1)->prepare_cluster_geometry()},
-        render::DrawBatch{.model_matrix = near_right, .cluster_geometry = plane(0.31f, 2.0f, 1)->prepare_cluster_geometry()},
+        render::DrawBatch{.model_matrix = far_left, .cluster_geometry = plane(1.55f, 5.0f, 7)->prepare_cluster_geometry()},
+        render::DrawBatch{.cluster_geometry = plane(0.8f, 2.0f, 5)->prepare_cluster_geometry()},
+        render::DrawBatch{.model_matrix = near_right, .cluster_geometry = plane(0.31f, 2.0f, 6)->prepare_cluster_geometry()},
     };
     REQUIRE(std::ranges::all_of(batches, [](const auto& batch) {
         return batch.cluster_geometry && batch.cluster_geometry->clusters.size() == 1;
@@ -231,22 +240,25 @@ TEST_CASE("Cluster hardware indirect draws prioritize near depth then screen cov
     const auto depth = graph.create_texture("OrderDepth").extent({extent.width, extent.height, 1})
         .format(FORMAT_D32_SFLOAT).allow_depth_stencil().finish();
     const auto frame = pass.build(graph, batches, projection, color, depth, extent,
-        {.software_edge_limit = 12}, 0);
+        {.software_edge_limit = 1, .hardware_triangle_bins = binned}, 0);
     REQUIRE(frame);
     RHITextureRef output;
     REQUIRE(graph.extract_texture(color, output));
     const auto ranges = graph.get_buffer("ClusterHardwareRangesMain");
-    const auto arguments = graph.get_buffer("ClusterHardwareDrawMain");
-    constexpr std::array<uint32_t, 6> expected{1, 2, 2, 2, 0, 2};
+    auto arguments = graph.get_buffer("ClusterHardwareDrawMain");
+    auto* argument_node = dynamic_cast<RDGBufferNode*>(graph.get_graph()->GetNode(arguments.id()));
+    REQUIRE(argument_node);
+    const auto argument_bytes = argument_node->get_info().size;
+    constexpr std::array<uint32_t, 6> expected{1, 50, 2, 72, 0, 98};
     auto readback = backend->create_buffer({
-        .size = sizeof(expected) + sizeof(RHIIndirectCommand), .memory_usage = MEMORY_USAGE_GPU_TO_CPU});
+        .size = sizeof(expected) + argument_bytes, .memory_usage = MEMORY_USAGE_GPU_TO_CPU});
     REQUIRE(readback);
     const auto dst = graph.create_buffer("OrderReadback").import(readback, RESOURCE_STATE_TRANSFER_DST).finish();
     graph.create_copy_pass("ReadSortedRanges").read_buffer(ranges).read_buffer(arguments).write_buffer(dst)
-        .execute([ranges, arguments, dst](RDGPassContext ctx) {
+        .execute([ranges, arguments, dst, argument_bytes](RDGPassContext ctx) {
             const auto buffer = ctx.builder->resolve(dst);
             ctx.command->copy_buffer(ctx.builder->resolve(ranges), 0, buffer, 0, sizeof(expected));
-            ctx.command->copy_buffer(ctx.builder->resolve(arguments), 0, buffer, sizeof(expected), sizeof(RHIIndirectCommand));
+            ctx.command->copy_buffer(ctx.builder->resolve(arguments), 0, buffer, sizeof(expected), argument_bytes);
         }).finish();
     REQUIRE(graph.compile());
     REQUIRE(pass.prepare(*frame, graph, 0));
@@ -265,9 +277,22 @@ TEST_CASE("Cluster hardware indirect draws prioritize near depth then screen cov
     REQUIRE(result);
     CHECK(std::equal(expected.begin(), expected.end(), result));
     const auto* draw = reinterpret_cast<const RHIIndirectCommand*>(result + expected.size());
-    CHECK(draw->vertex_count == render::CLUSTER_MAX_TRIANGLES * 3);
-    CHECK(draw->instance_count == batches.size());
-    CHECK(draw->first_vertex == 0);
+    if (binned) {
+        REQUIRE(argument_bytes >= 4 * sizeof(RHIIndirectCommand) + sizeof(uint32_t));
+        CHECK(result[(sizeof(expected) + argument_bytes) / sizeof(uint32_t) - 1] == 3);
+        constexpr std::array capacities{64u, 96u, 124u};
+        for (uint32_t i = 0; i < capacities.size(); ++i) {
+            CHECK(draw[i].vertex_count == capacities[i] * 3);
+            CHECK(draw[i].instance_count == 1);
+            CHECK(draw[i].first_vertex == 0);
+            CHECK(draw[i].first_instance == i);
+        }
+    } else {
+        CHECK(draw->vertex_count == render::CLUSTER_MAX_TRIANGLES * 3);
+        CHECK(draw->instance_count == batches.size());
+        CHECK(draw->first_vertex == 0);
+        CHECK(draw->first_instance == 0);
+    }
     readback->unmap();
     REQUIRE(output);
     std::vector<uint8_t> pixels(extent.width * extent.height * 4);
@@ -485,51 +510,91 @@ TEST_CASE("Double-sided masked clusters reveal geometry through alpha holes acro
     constexpr Extent2D extent{65, 63};
     const auto pool = backend->create_command_pool({backend->get_queue({QUEUE_TYPE_GRAPHICS, 0})});
     REQUIRE(pool);
-    render::GpuClusterPass pass;
-    REQUIRE(pass.init(FORMAT_R8G8B8A8_UNORM, FORMAT_D32_SFLOAT));
-    REQUIRE(pass.can_shade(batches[1]));
-    for (uint64_t frame_id = 0; frame_id < 3; ++frame_id) {
-        CAPTURE(frame_id);
-        // Move the card from behind the background to its front while keeping history valid.
-        batches[1].model_matrix.m[3][2] = frame_id == 0 ? 0.0f : -0.5f;
-        batches[1].inv_model_matrix = batches[1].model_matrix.inverse();
-        RDGBuilder graph;
-        const auto depth = graph.create_texture("MaskedDepth").extent({extent.width, extent.height, 1})
-            .format(FORMAT_D32_SFLOAT).allow_depth_stencil().finish();
-        render::GBufferOutputHandles gbuffer;
-        const auto frame = pass.build(graph, batches, Mat4::Identity(), RDGTextureHandle{UINT32_MAX}, depth, extent,
-            {}, frame_id, &gbuffer);
-        REQUIRE(frame);
-        RHITextureRef output, normals;
-        REQUIRE(graph.extract_texture(gbuffer.albedo_ao, output));
-        REQUIRE(graph.extract_texture(gbuffer.normal_roughness, normals));
-        REQUIRE(graph.compile());
-        REQUIRE(pass.prepare(*frame, graph, 0));
-        backend->get_immediate_command()->submit_pending();
-        const auto command = pool->create_command_list(true);
-        const auto fence = backend->create_fence(true);
-        REQUIRE((command && fence));
-        command->begin_command();
-        REQUIRE(graph.execute_compiled(command, 0));
-        command->end_command();
-        command->execute(fence);
-        pass.publish_history(*frame);
-        fence->wait();
-        REQUIRE((output && normals));
-        std::vector<uint8_t> pixels(extent.width * extent.height * 4);
-        const auto readback = backend->create_command_context(nullptr);
-        REQUIRE(readback->read_texture(output, pixels.data(), pixels.size()));
-        const auto pixel = [&](uint32_t x) {
-            Pixel rgba;
-            std::copy_n(pixels.data() + (31 * extent.width + x) * 4, 4, rgba.data());
-            return rgba;
-        };
-        CHECK(pixel(22) == Pixel{255, 0, 0, 255});
-        const Pixel expected = frame_id == 0 ? Pixel{255, 0, 0, 255} : Pixel{0, 255, 0, 255};
-        CHECK(pixel(42) == expected);
-        if (frame_id != 0) {
-            REQUIRE(readback->read_texture(normals, pixels.data(), pixels.size()));
-            CHECK(pixel(42)[2] == 0);
+    const std::array modes{
+        render::GpuClusterRasterOptions{},
+        render::GpuClusterRasterOptions{.packed_material_vertices = true},
+        render::GpuClusterRasterOptions{.software_vrs = true},
+        render::GpuClusterRasterOptions{.packed_material_vertices = true, .software_vrs = true},
+        render::GpuClusterRasterOptions{.packed_material_vertices = true, .software_vrs = true, .hardware_triangle_bins = true},
+    };
+    std::array<std::vector<uint8_t>, 3> reference_albedo;
+    for (const auto& options : modes) {
+        render::GpuClusterPass pass;
+        REQUIRE(pass.init(FORMAT_R8G8B8A8_UNORM, FORMAT_D32_SFLOAT));
+        REQUIRE(pass.can_shade(batches[1]));
+        for (uint64_t frame_id = 0; frame_id < 3; ++frame_id) {
+            CAPTURE(frame_id, options.packed_material_vertices, options.software_vrs);
+            // Move the card from behind the background to its front while keeping history valid.
+            batches[1].model_matrix.m[3][2] = frame_id == 0 ? 0.0f : -0.5f;
+            batches[1].inv_model_matrix = batches[1].model_matrix.inverse();
+            RDGBuilder graph;
+            const auto depth = graph.create_texture("MaskedDepth").extent({extent.width, extent.height, 1})
+                .format(FORMAT_D32_SFLOAT).allow_depth_stencil().finish();
+            render::GBufferOutputHandles gbuffer;
+            const auto frame = pass.build(graph, batches, Mat4::Identity(), RDGTextureHandle{UINT32_MAX}, depth, extent,
+                options, frame_id, &gbuffer);
+            REQUIRE(frame);
+            if (options.packed_material_vertices) {
+                REQUIRE(graph.get_buffer("ClusterPackedMaterialVertices") != RDGBufferHandle(UINT32_MAX));
+            }
+            constexpr size_t rate_count = ((extent.width + 1) / 2) * ((extent.height + 1) / 2);
+            RHIBufferRef rate_readback;
+            if (options.software_vrs) {
+                const auto rates = graph.get_texture("ClusterVrsRates");
+                REQUIRE(rates != RDGTextureHandle(UINT32_MAX));
+                if (frame_id == 2) {
+                    const auto buffer = graph.create_buffer("ReadVrsRates").size(rate_count * sizeof(uint32_t))
+                        .memory_usage(MEMORY_USAGE_GPU_TO_CPU).finish();
+                    const TextureSubresourceLayers layers{TEXTURE_ASPECT_COLOR, 0, 0, 1};
+                    graph.create_copy_pass("ReadVrsRates").from(rates, layers).write_buffer(buffer)
+                        .execute([=](RDGPassContext ctx) {
+                            ctx.command->copy_texture_to_buffer(ctx.builder->resolve(rates), layers, ctx.builder->resolve(buffer), 0);
+                        }).finish();
+                    REQUIRE(graph.extract_buffer(buffer, rate_readback));
+                }
+            }
+            RHITextureRef output, normals;
+            REQUIRE(graph.extract_texture(gbuffer.albedo_ao, output));
+            REQUIRE(graph.extract_texture(gbuffer.normal_roughness, normals));
+            REQUIRE(graph.compile());
+            REQUIRE(pass.prepare(*frame, graph, 0));
+            backend->get_immediate_command()->submit_pending();
+            const auto command = pool->create_command_list(true);
+            const auto fence = backend->create_fence(true);
+            REQUIRE((command && fence));
+            command->begin_command();
+            REQUIRE(graph.execute_compiled(command, 0));
+            command->end_command();
+            command->execute(fence);
+            pass.publish_history(*frame);
+            fence->wait();
+            REQUIRE((output && normals));
+            std::vector<uint8_t> pixels(extent.width * extent.height * 4);
+            const auto readback = backend->create_command_context(nullptr);
+            REQUIRE(readback->read_texture(output, pixels.data(), pixels.size()));
+            const auto pixel = [&](uint32_t x) {
+                Pixel rgba;
+                std::copy_n(pixels.data() + (31 * extent.width + x) * 4, 4, rgba.data());
+                return rgba;
+            };
+            CHECK(pixel(22) == Pixel{255, 0, 0, 255});
+            const Pixel expected = frame_id == 0 ? Pixel{255, 0, 0, 255} : Pixel{0, 255, 0, 255};
+            CHECK(pixel(42) == expected);
+            if (reference_albedo[frame_id].empty()) reference_albedo[frame_id] = pixels;
+            else CHECK(std::ranges::equal(reference_albedo[frame_id], pixels));
+            if (frame_id != 0) {
+                REQUIRE(readback->read_texture(normals, pixels.data(), pixels.size()));
+                CHECK(pixel(42)[2] == 0);
+            }
+            if (options.software_vrs && frame_id == 2) {
+                REQUIRE(rate_readback);
+                const auto* values = static_cast<const uint32_t*>(rate_readback->map());
+                REQUIRE(values);
+                const std::span rate_data(values, rate_count);
+                CHECK(std::ranges::find(rate_data, 0u) != rate_data.end());
+                CHECK(std::ranges::find(rate_data, 0xe4u) != rate_data.end());
+                rate_readback->unmap();
+            }
         }
     }
     CHECK_FALSE(backend->check_debug_messages("Double-sided masked clusters"));

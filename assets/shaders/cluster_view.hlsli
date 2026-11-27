@@ -6,5 +6,6 @@ cbuffer View : register(b0) {
     uint software_edge_limit;
     uint use_history;
     float lod_pixel_error;
-    uint cull_backfaces;
+    uint raster_flags;
+    uint use_vrs_history;
 };
