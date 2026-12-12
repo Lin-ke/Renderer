@@ -11,6 +11,7 @@
 #include <optional>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -61,6 +62,7 @@ class RDGComputePassBuilder;
 class RDGRayTracingPassBuilder;
 class RDGPresentPassBuilder;
 class RDGCopyPassBuilder;
+class RDGResourcePool;
 
 struct RDGQueueCommands {
     RHICommandListRef graphics;
@@ -74,24 +76,7 @@ struct RDGCompileInfo {
     std::string error;
 };
 
-/**
- * @brief The main entry point for building and executing the Render Dependency Graph.
- * 
- * **Design Concepts (referenced from UE's RDG):**
- * - RDG has a single-frame lifecycle. Resources allocated (except imported ones) are transient.
- * - Resource handles are returned instead of raw pointers, ensuring safety.
- * - Resources are allocated from a pool to minimize overhead.
- * 
- * **Current Implementation Status:**
- * - Basic graph construction and execution.
- * - Automatic barrier generation (resource state tracking).
- * - Automatic transient resource allocation and aliasing (pooling).
- * 
- * **TODOs:**
- * - Async Compute / Multi-queue support.
- * - Fine-grained subresource barriers.
- * - Multi-threaded command recording.
- */
+// Declares logical resources and compiles pass order and resource access.
 class RDGBuilder {
 public:
     RDGBuilder() = default;
@@ -114,6 +99,8 @@ public:
     // --- Retrieval Methods ---
     
     RDGTextureHandle get_texture(std::string name);
+    RHIFormat get_texture_format(RDGTextureHandle handle) const;
+    Extent3D get_texture_extent(RDGTextureHandle handle) const;
     RDGBufferHandle get_buffer(std::string name);
     RDGRenderPassHandle get_render_pass(std::string name) { return get_pass<RDGRenderPassNodeRef, RDGRenderPassHandle>(name); }
     RDGComputePassHandle get_compute_pass(std::string name) { return get_pass<RDGComputePassNodeRef, RDGComputePassHandle>(name); }
@@ -123,25 +110,17 @@ public:
 
     std::shared_ptr<DependencyGraph::DependencyGraph> get_graph() { return graph_; }
 
-    /**
-     * @brief Compiles and executes the graph.
-     * 1. Culls unused passes and topologically sorts live dependencies.
-     * 2. Allocates resources (if not imported).
-     * 3. Generates barriers.
-     * 4. Executes the pass callback (recording commands).
-     * 5. Releases transient resources.
-     */
     bool compile(); // Does not allocate GPU resources or execute callbacks.
+    // Standalone recording for callers that submit their own command list.
     bool execute(const RHICommandListRef& command);
     bool execute_compiled(RHICommandListRef command, uint32_t frame_slot);
     bool prepare_pipeline(uint32_t frame_slot, const std::function<RHICommandListRef(uint32_t)>& command_for_pass,
         bool validate_access = true,
         const std::function<RHICommandListRef(uint32_t, bool)>& command_for_barrier = {});
     bool has_async_compute() const;
-    bool record_async_pipeline(uint32_t frame_slot, std::vector<RDGQueueCommands>& steps);
     bool set_texture_final_state(RDGTextureHandle texture, RHIResourceState state);
-    bool bind_external_texture(RDGTextureHandle handle, const RHITextureRef& texture);
-    bool bind_external_buffer(RDGBufferHandle handle, const RHIBufferRef& buffer);
+    // Select an existing graph texture to be backed by an external allocation before compiling.
+    std::optional<RHITextureInfo> declare_external_texture(RDGTextureHandle texture, RHIResourceState initial_state);
     const RDGCompileInfo& get_compile_info() const { return compile_info_; }
     const std::vector<RDGPassNodeRef>& get_execution_passes() const { return execution_passes_; }
     bool keep_pass(RDGPassHandle pass, bool keep = true);
@@ -166,35 +145,8 @@ public:
     const RDGBlackBoard& get_blackboard() const { return black_board_; }
 
 private:
-    void begin_profile();
-    void end_profile();
-    void profile_resource(RDGResourceNodeRef node, RHIResourceRef resource);
-    std::optional<RDGProfile> profile_;
-    uint64_t profile_generation_ = 0;
-    std::unordered_map<NodeID, size_t> profile_resource_indices_;
+    void reset_executed_graph();
     std::unordered_map<NodeID, std::vector<NodeID>> compiled_dependencies_;
-    struct TextureStates {
-        RHITextureRef resource;
-        std::vector<RHIResourceState> subresources;
-        uint32_t mips;
-        uint32_t layers;
-        TextureAspectFlags aspects;
-    };
-    using TextureStateMap = std::unordered_map<RHITexture*, TextureStates>;
-    using BufferStateMap = std::unordered_map<RHIBuffer*, RHIResourceState>;
-    void plan_pass_barriers(RDGPassNodeRef pass, const RHICommandListRef& command,
-        TextureStateMap& textures, BufferStateMap& buffers, bool after);
-    void plan_texture_barriers(RDGTextureNodeRef node, TextureSubresourceRange range, RHIResourceState state,
-        const RHICommandListRef& command, TextureStateMap& textures);
-    void prepare_descriptor_set(RDGPassNodeRef pass);
-    void validate_pass_accesses(RDGPassNodeRef pass, const RHICommandListRef& command);
-    void prepare_render_target(RDGRenderPassNodeRef pass, RHIRenderPassInfo& render_pass_info);
-    void release_pass_views(RDGPassNodeRef pass);
-    void execute_pass(RDGRenderPassNodeRef pass, const RHICommandListRef& command);
-    void execute_pass(RDGComputePassNodeRef pass, const RHICommandListRef& command);
-    void execute_pass(RDGRayTracingPassNodeRef pass, const RHICommandListRef& command);
-    void execute_pass(RDGPresentPassNodeRef pass, const RHICommandListRef& command);
-    void execute_pass(RDGCopyPassNodeRef pass, const RHICommandListRef& command);
 
     template <typename Type, typename Handle>
     Handle get_pass(std::string name) {
@@ -205,15 +157,6 @@ private:
         }
         return dynamic_cast<Type>(node)->get_handle();
     }
-
-public:
-    RHITextureRef resolve(RDGTextureNodeRef texture_node);
-    RHITextureRef resolve(RDGTextureHandle handle);
-    RHIBufferRef resolve(RDGBufferNodeRef buffer_node);
-    RHIBufferRef resolve(RDGBufferHandle handle);
-private:
-    void release(RDGTextureNodeRef texture_node, RHIResourceState state);
-    void release(RDGBufferNodeRef buffer_node, RHIResourceState state);
 
     std::vector<RDGPassNodeRef> passes_;
     std::vector<RDGPassNodeRef> execution_passes_;
@@ -235,8 +178,95 @@ private:
     std::shared_ptr<DependencyGraph::DependencyGraph> graph_ = std::make_shared<DependencyGraph::DependencyGraph>();
     RDGBlackBoard black_board_;
 
-    uint32_t frame_slot_ = 0;
     bool compiled_ = false;
+    friend class RDGExecution;
+};
+
+// Binds physical resources and records one compiled graph on the execution thread.
+class RDGExecution {
+public:
+    RDGExecution(RDGBuilder& builder, uint32_t frame_slot, RDGResourcePool* pool = nullptr);
+    ~RDGExecution();
+    RDGExecution(const RDGExecution&) = delete;
+    RDGExecution& operator=(const RDGExecution&) = delete;
+
+    bool bind_external_texture(RDGTextureHandle handle, const RHITextureRef& texture);
+    bool bind_external_buffer(RDGBufferHandle handle, const RHIBufferRef& buffer);
+    // The caller supplies current contents for a pass's imported output attachments.
+    bool reuse_imported_outputs(RDGRenderPassHandle handle);
+    bool prepare_pipeline(const std::function<RHICommandListRef(uint32_t)>& command_for_pass,
+        bool validate_access = true,
+        const std::function<RHICommandListRef(uint32_t, bool)>& command_for_barrier = {},
+        std::span<const RDGPassNodeRef> recording_order = {});
+    // An empty result means the graph has no safe overlap and is still ready for normal recording.
+    bool record_async_pipeline(std::vector<RDGQueueCommands>& steps);
+    RHITextureRef resolve(RDGTextureHandle handle);
+    RHIBufferRef resolve(RDGBufferHandle handle);
+
+    // Publish reusable allocations after all work for this execution is submitted.
+    void recycle_submitted();
+
+private:
+    template <typename Ref>
+    struct Allocation {
+        Ref resource;
+        RHIResourceState state = RESOURCE_STATE_UNDEFINED;
+        bool owned = false;
+        bool reusable = false;
+    };
+
+    struct TextureStates {
+        RHITextureRef resource;
+        std::vector<RHIResourceState> subresources;
+        uint32_t mips;
+        uint32_t layers;
+        TextureAspectFlags aspects;
+    };
+    using TextureStateMap = std::unordered_map<RHITexture*, TextureStates>;
+    using BufferStateMap = std::unordered_map<RHIBuffer*, RHIResourceState>;
+    struct DescriptorLease {
+        RHIDescriptorSetRef descriptor;
+        RHIRootSignatureRef root;
+        uint32_t set;
+    };
+
+    const RHITextureRef& bound_texture(RDGTextureNodeRef node) const;
+    const RHIBufferRef& bound_buffer(RDGBufferNodeRef node) const;
+    RHITextureRef resolve(RDGTextureNodeRef node);
+    RHIBufferRef resolve(RDGBufferNodeRef node);
+    RHITextureViewRef acquire_view(const RHITextureViewInfo& info);
+    RHIDescriptorSetRef acquire_descriptor(const RHIRootSignatureRef& root, uint32_t set);
+    void plan_pass_barriers(RDGPassNodeRef pass, const RHICommandListRef& command,
+        TextureStateMap& textures, BufferStateMap& buffers, bool after);
+    void plan_texture_barriers(RDGTextureNodeRef node, TextureSubresourceRange range, RHIResourceState state,
+        const RHICommandListRef& command, TextureStateMap& textures);
+    void prepare_descriptor_set(RDGPassNodeRef pass);
+    void validate_pass_accesses(RDGPassNodeRef pass, const RHICommandListRef& command);
+    void prepare_render_target(RDGRenderPassNodeRef pass, RHIRenderPassInfo& render_pass_info);
+    void release_pass_views();
+    void execute_pass(RDGRenderPassNodeRef pass, const RHICommandListRef& command);
+    void execute_pass(RDGComputePassNodeRef pass, const RHICommandListRef& command);
+    void execute_pass(RDGRayTracingPassNodeRef pass, const RHICommandListRef& command);
+    void execute_pass(RDGPresentPassNodeRef pass, const RHICommandListRef& command);
+    void execute_pass(RDGCopyPassNodeRef pass, const RHICommandListRef& command);
+    void begin_profile();
+    void end_profile();
+    void profile_resource(RDGResourceNodeRef node, RHIResourceRef resource);
+
+    RDGBuilder& builder_;
+    RDGResourcePool* pool_;
+    uint32_t frame_slot_;
+    bool prepared_ = false;
+    std::vector<NodeID> reused_passes_;
+    std::vector<Allocation<RHITextureRef>> textures_;
+    std::vector<Allocation<RHIBufferRef>> buffers_;
+    std::vector<std::pair<NodeID, RHITextureInfo>> reusable_textures_;
+    std::vector<RHITextureViewRef> pass_views_;
+    std::array<RHIDescriptorSetRef, MAX_DESCRIPTOR_SETS> pass_descriptors_;
+    std::vector<DescriptorLease> descriptor_leases_;
+    std::optional<RDGProfile> profile_;
+    uint64_t profile_generation_ = 0;
+    std::unordered_map<NodeID, size_t> profile_resource_indices_;
 };
 
 /**
@@ -369,7 +399,12 @@ public:
 
     RDGComputePassBuilder& never_cull(bool keep = true) { builder_->keep_pass(pass_->get_handle(), keep); return *this; }
     RDGComputePassBuilder& depends_on(RDGPassHandle dependency) { builder_->add_dependency(pass_->get_handle(), dependency); return *this; }
-    RDGComputePassBuilder& async_compute(bool enabled = true) { pass_->async_compute_ = enabled; return *this; }
+    RDGComputePassBuilder& async_compute(bool enabled = true,
+        RDGAsyncComputePolicy policy = RDGAsyncComputePolicy::AllowOverlap) {
+        pass_->async_compute_ = enabled;
+        pass_->async_compute_policy_ = policy;
+        return *this;
+    }
 
     RDGComputePassBuilder& pass_index(uint32_t x = 0, uint32_t y = 0, uint32_t z = 0);
     RDGComputePassBuilder& root_signature(RHIRootSignatureRef root_signature);

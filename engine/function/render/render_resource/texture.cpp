@@ -461,11 +461,17 @@ void Texture::load_from_image_data() {
         layers.push_back({i, std::move(*decoded)});
     }
     if (layers.empty()) return;
+    const bool hdr = layers.front().image.hdr;
+    if (std::any_of(layers.begin(), layers.end(), [hdr](const auto& layer) { return layer.image.hdr != hdr; })) {
+        ERR(LogRenderResource, "Cannot mix HDR and LDR layers in texture '{}'", name_);
+        return;
+    }
 
     EngineContext::run_device_task([&] {
         auto backend = EngineContext::rhi();
         extent_ = {layers.front().image.width, layers.front().image.height, 1};
         mip_levels_ = extent_.mip_size();
+        if (hdr) format_ = FORMAT_R32G32B32A32_SFLOAT;
         init_rhi(format_);
         if (!texture_ || !texture_view_) {
             discard_failed_upload();

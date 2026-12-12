@@ -5,6 +5,8 @@
 #include "engine/function/render/render_pass/forward_pass.h"
 #include "engine/function/render/render_pass/npr_forward_pass.h"
 #include "engine/function/render/render_pass/mesh_pass.h"
+#include "engine/function/render/render_pass/ambient_occlusion_pass.h"
+#include <functional>
 #include <memory>
 #include <vector>
 #include <optional>
@@ -22,8 +24,12 @@ namespace render {
     class NPRForwardPass;
     class GBufferPass;
     class DeferredLightingPass;
+    class DiffuseBouncePass;
     struct DrawBatch;
     struct GBufferOutputHandles;
+    struct DirectionalShadowMap;
+    struct AreaShadowMap;
+    struct FilteredEnvironment;
 }
 
 /**
@@ -91,7 +97,7 @@ public:
      */
     void collect_draw_batches(std::vector<render::DrawBatch>& batches);
     void collect_draw_batches(const Scene* scene, std::vector<render::DrawBatch>& batches,
-                              const Mat4* view_projection = nullptr, bool cluster_geometry = false);
+                              const Mat4* view_projection = nullptr, bool cluster_geometry = false, bool pvs_geometry = false);
     const std::vector<render::DrawBatch>& get_current_batches() const { return current_batches_; }
 
     /**
@@ -105,9 +111,19 @@ public:
     void build_rdg(RDGBuilder& builder, RDGTextureHandle color_target,
                    RDGTextureHandle depth_target, const RenderCamera& camera,
                    const RenderLights& lights, bool enable_pbr, bool enable_npr,
-                   const render::GBufferOutputHandles* existing_gbuffer = nullptr);
+                   const render::GBufferOutputHandles* existing_gbuffer = nullptr,
+                   const render::DirectionalShadowMap* shadow = nullptr,
+                   const render::FilteredEnvironment* environment = nullptr, float diffuse_bounce_strength = 0.0f,
+                   const render::AreaShadowMap* area_shadow = nullptr, float ambient_occlusion_strength = 0.0f,
+                   float distant_normal_filter = 0.0f, const std::function<void(RDGTextureHandle)>& build_virtual_shadow = {},
+                   render::AmbientOcclusionMode ambient_occlusion_mode = render::AmbientOcclusionMode::Graphics);
     void build_deferred_lighting(RDGBuilder& builder, RDGTextureHandle color_target,
-        const render::GBufferOutputHandles& gbuffer, const RenderCamera& camera, const RenderLights& lights);
+        const render::GBufferOutputHandles& gbuffer, const RenderCamera& camera, const RenderLights& lights,
+        const render::DirectionalShadowMap* shadow = nullptr,
+        const render::FilteredEnvironment* environment = nullptr, float diffuse_bounce_strength = 0.0f,
+        const render::AreaShadowMap* area_shadow = nullptr, float ambient_occlusion_strength = 0.0f,
+        float distant_normal_filter = 0.0f,
+        render::AmbientOcclusionMode ambient_occlusion_mode = render::AmbientOcclusionMode::Graphics);
     
     /**
      * @brief Cleanup runtime state for testing (keeps passes initialized)
@@ -125,6 +141,8 @@ private:
     std::shared_ptr<render::NPRForwardPass> npr_forward_pass_;
     std::shared_ptr<render::GBufferPass> g_buffer_pass_;
     std::shared_ptr<render::DeferredLightingPass> deferred_lighting_pass_;
+    std::shared_ptr<render::DiffuseBouncePass> diffuse_bounce_pass_;
+    std::shared_ptr<render::AmbientOcclusionPass> ambient_occlusion_pass_;
 
     std::vector<MeshRendererComponent*> mesh_renderers_;
     CameraComponent* active_camera_ = nullptr;

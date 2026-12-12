@@ -7,40 +7,7 @@ target("shaders")
 
         local shader_dir = path.join(os.projectdir(), "assets", "shaders")
         local output_dir = path.join(target:targetdir(), "shaders")
-        local vertex = {"VSMain", "vs_5_0"}
-        local pixel = {"PSMain", "ps_5_0"}
-        local programs = {
-            {"bloom", {"BrightCS", "cs_5_0"}, {"BlurCS", "cs_5_0"},
-                {"CompositeVS", "vs_5_0"}, {"CompositePS", "ps_5_0"}},
-            {"deferred_lighting", vertex, pixel},
-            {"depth_pass", vertex},
-            {"depth_visualize", vertex, pixel},
-            {"forward_pass", vertex, pixel},
-            {"g_buffer", vertex, pixel},
-            {"g_buffer_gpu", {"VSMain", "vs_6_6"}, {"PSMain", "ps_6_6"}, {"DepthVS", "vs_6_6"}},
-            {"generate_mipmaps", {"main", "cs_5_0"}},
-            {"gpu_driven", {"ResetCS", "cs_5_0"}, {"CullCS", "cs_5_0"}, {"CullHiZCS", "cs_5_0"}, vertex, pixel},
-            {"hi_z", {"ReduceHiZCS", "cs_5_0"}, {"ReduceHiZ2CS", "cs_5_0"}, {"ReduceHiZ3CS", "cs_5_0"}, {"ReduceHiZ4CS", "cs_5_0"}},
-            {"cluster_hi_z", {"ReduceVisibilityHiZCS", "cs_5_0"}, {"ReduceVisibilityHiZ2CS", "cs_5_0"},
-                {"ReduceVisibilityHiZ3CS", "cs_5_0"}, {"ReduceVisibilityHiZ4CS", "cs_5_0"},
-                {"ReduceHistoryHiZ4CS", "cs_5_0"}},
-            {"cluster_raster", {"ClearCS", "cs_6_6"}, {"ClassifyCS", "cs_6_6"}, {"ClassifyLodCS", "cs_6_6"},
-                {"ClassifyCpuFrustumCS", "cs_6_6"}, {"ClassifyLodCpuFrustumCS", "cs_6_6"},
-                {"ResetClusterCullWorkCS", "cs_6_6"}, {"BuildMainClusterDispatchCS", "cs_6_6"},
-                {"CullDeferredClustersCS", "cs_6_6"}, {"BuildPostRasterDispatchCS", "cs_6_6"},
-                {"ResetRasterBinsCS", "cs_6_6"}, {"CountRasterRangesCS", "cs_6_6"}, {"ReserveRasterRangesCS", "cs_6_6"},
-                {"ScatterRasterRangesCS", "cs_6_6"}, {"RasterSoftwareRangeCS", "cs_6_6"},
-                {"HardwareRasterVS", "vs_6_6"}, {"HardwareBinnedRasterVS", "vs_6_6"}, {"HardwareRasterPS", "ps_6_6"},
-                {"HardwareMaskedVS", "vs_6_6"}, {"HardwareMaskedPackedVS", "vs_6_6"},
-                {"HardwareMaskedPS", "ps_6_6"}, {"ResolveVS", "vs_6_6"},
-                {"ResolvePS", "ps_6_6"}},
-            {"cluster_shading", {"ResolveMaterialPS", "ps_6_6"}, {"ResolvePackedMaterialPS", "ps_6_6"}},
-            {"cluster_vrs", {"ClassifyVrsRatesCS", "cs_6_6"},
-                {"ShadeVrsPS", "ps_6_6"}, {"ShadePackedVrsPS", "ps_6_6"}},
-            {"npr_forward", vertex, pixel},
-            {"panorama_to_cubemap_cs", {"CSMain", "cs_5_0"}},
-            {"skybox", vertex, pixel}
-        }
+        local programs = import("programs", {rootdir = shader_dir, anonymous = true})()
 
         local msvc = target:toolchain("msvc")
         local vcvars = msvc and msvc:config("vcvars") or {}
@@ -86,7 +53,7 @@ target("shaders")
         local flags = config.mode() == "debug" and {"/Ges", "/Zi", "/Od"} or {"/Ges", "/O1"}
         for _, program in ipairs(programs) do
             local name = program[1]
-            local source = path.join(shader_dir, name .. ".hlsl")
+            local source = path.join(shader_dir, (program.source or name) .. ".hlsl")
             local files, signatures = {}, {}
             track(source, files, signatures, {})
             for index = 2, #program do
@@ -94,7 +61,7 @@ target("shaders")
                 local use_dxc = profile:find("_6_", 1, true)
                 local compiler = use_dxc and dxc or fxc
                 local compiler_flags = use_dxc and (config.mode() == "debug" and {"/Ges", "/Zi", "/Od", "/Qembed_debug"}
-                    or {"/Ges", "/O1"}) or flags
+                    or {"/Ges", program.release_optimization or "/O1"}) or flags
                 local output = path.join(output_dir, name .. "." .. entry .. ".cso")
                 local temporary = output .. ".tmp"
                 depend.on_changed(function ()

@@ -239,3 +239,43 @@ TEST_CASE("Profile export handles empty captures, HTML paths and output failures
     CHECK_FALSE(profile.write(directory / "empty.json" / "bad.json"));
     test_utils::TestContext::reset();
 }
+
+TEST_CASE("Profile embeds PIX replay counters for RDG passes and preserves unavailable values", "[profile]") {
+    test_utils::TestContext::reset();
+    const auto csv_path = test_utils::TestContext::project_dir() / "pix-events.csv";
+    {
+        std::ofstream csv(csv_path, std::ios::binary);
+        csv << "\xef\xbb\xbf" "Queue ID, Parent, Name, Global ID, % Texture Pipes Busy, % Wave Context Occupancy\r\n"
+            "1, -1, \"RDG 17: Shade, \"\"Resolve\"\"\" , , 97, 72\r\n"
+            "2, 1, DrawInstanced, 31, 99, 100\r\n"
+            "3, -1, RDG 18: Clear, , 0, \r\n";
+        csv.close();
+        REQUIRE(csv);
+    }
+    const auto pix = read_profile_pix_counters(csv_path, 73);
+    auto& profile = ProfileSession::instance();
+    REQUIRE(profile.begin("PIX replay counters"));
+    profile.end();
+    const auto path = utils::get_engine_path() / "build/test-results/profile-export/pix-counters.json";
+    REQUIRE(profile.write(path, &pix));
+    std::ifstream file(path);
+    const std::string text((std::istreambuf_iterator<char>(file)), {});
+    CEREAL_RAPIDJSON_NAMESPACE::Document report;
+    report.Parse(text.c_str());
+    REQUIRE_FALSE(report.HasParseError());
+    REQUIRE(report.HasMember("pix_gpu_capture"));
+    const auto& replay = report["pix_gpu_capture"];
+    REQUIRE(std::string_view(replay["status"].GetString()) == "available");
+    CHECK(replay["frame_id"].GetUint64() == 73);
+    REQUIRE(replay["passes"].Size() == 2);
+    const auto& shade = replay["passes"][0];
+    CHECK(shade["pass_id"].GetUint() == 17);
+    CHECK(std::string_view(shade["name"].GetString()) == "Shade, \"Resolve\"");
+    CHECK(shade["counters"]["% Texture Pipes Busy"].GetDouble() == 97);
+    CHECK(shade["counters"]["% Wave Context Occupancy"].GetDouble() == 72);
+    const auto& clear = replay["passes"][1]["counters"];
+    CHECK(clear["% Texture Pipes Busy"].GetDouble() == 0);
+    CHECK(clear["% Wave Context Occupancy"].IsNull());
+    CHECK(report["gpu_frames"].Empty());
+    test_utils::TestContext::reset();
+}

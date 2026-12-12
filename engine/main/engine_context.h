@@ -22,6 +22,7 @@ class Window;
 class AssetManager;
 class ThreadPool;
 class World;
+class RemoteInspector;
 
 class EngineContext {
 public:
@@ -93,6 +94,7 @@ private:
     std::unique_ptr<RenderResourceManager> render_resource_manager_;
     std::unique_ptr<World> world_;
     std::unique_ptr<ThreadPool> thread_pool_;
+    std::unique_ptr<RemoteInspector> remote_inspector_;
     std::unique_ptr<std::jthread> render_thread_;
 	void main_loop_internal();
     void render_loop();

@@ -16,6 +16,7 @@
 #include "engine/core/utils/path_utils.h"
 #include <fstream>
 #include <chrono>
+#include <cstdio>
 #include <iomanip>
 
 namespace test_utils {
@@ -217,10 +218,16 @@ bool export_profiler_trace(const std::string& filename) {
     return export_chrome_tracing(filename, frames);
 }
 
-bool RenderTestApp::run(const Config& config, std::vector<uint8_t>& out_screenshot_data, int* out_frames) {
+namespace {
+
+bool run_render_test_internal(const RenderTestApp::Config& config,
+                              std::vector<uint8_t>* out_single_screenshot,
+                              std::vector<RenderTestApp::CapturedFrame>* out_sequence,
+                              int* out_frames) {
     if (out_frames) *out_frames = 0;
-    out_screenshot_data.clear();
-    // Enable profiler and start a frame for asset loading phase
+    if (out_single_screenshot) out_single_screenshot->clear();
+    if (out_sequence) out_sequence->clear();
+
     auto& profiler = CpuProfiler::instance();
     profiler.set_enabled(true);
     profiler.begin_frame();
@@ -246,12 +253,14 @@ bool RenderTestApp::run(const Config& config, std::vector<uint8_t>& out_screensh
         return false;
     }
 
-    // End asset loading frame — all asset timing is captured here
     profiler.end_frame();
 
-    // Export profiler trace for analysis
     std::string trace_path = (utils::get_engine_path() / "build/test-results/profile_trace.json").string();
     export_profiler_trace(trace_path);
+
+    if (config.on_frame && result.camera) {
+        result.camera->set_external_control(true);
+    }
 
     // 3. Set up custom RDG build function if provided
     if (config.build_rdg_func) {
@@ -261,37 +270,73 @@ bool RenderTestApp::run(const Config& config, std::vector<uint8_t>& out_screensh
     // 4. Render
     int frames = 0;
     bool screenshot_taken = false;
-    
+    bool sequence_ok = true;
+    const int seq_start = config.capture_start_frame;
+    const int seq_end = seq_start > 0 ? (config.capture_end_frame > 0 ? config.capture_end_frame : config.max_frames) : 0;
+    const int expected_seq_count = (seq_start > 0 && seq_end >= seq_start && seq_start <= config.max_frames)
+        ? (std::min(seq_end, config.max_frames) - seq_start + 1) : 0;
+    int seq_captured = 0;
+
     auto* window = EngineContext::window();
-    
+
     while (frames < config.max_frames) {
-        // Process window messages for input events
         if (window && !window->process_messages()) {
             break;
         }
-        
+
         Input::get_instance().tick();
+        if (config.on_frame) {
+            config.on_frame(frames, *result.scene, *result.camera);
+        }
         EngineContext::world()->tick(0.016f);
-        
+
         auto packet = EngineContext::render_system()->make_render_packet(
             result.scene.get(), result.camera, frames);
         bool should_continue = EngineContext::render_system()->tick(packet);
         if (!should_continue) break;
-        
+
+        const int frame_index = frames;
         frames++;
-        
-        if (config.capture_frame > 0 && frames == config.capture_frame && !screenshot_taken) {
-            Extent2D extent;
-            if (EngineContext::render_system()->capture_frame(out_screenshot_data, extent)) {
-                auto path = config.screenshot_path.empty() ?
-                    (utils::get_engine_path() / "build/test-results" / (std::filesystem::path(config.scene_path).stem().string() + ".png")).string() : config.screenshot_path;
-                screenshot_taken = save_screenshot_png(path, extent.width, extent.height, out_screenshot_data);
+
+        const bool capture_single = out_single_screenshot && config.capture_frame > 0 &&
+            frames == config.capture_frame && !screenshot_taken;
+        const bool capture_seq = out_sequence && seq_start > 0 && frames >= seq_start && frames <= seq_end;
+
+        if (capture_single || capture_seq) {
+            std::vector<uint8_t> captured_rgba;
+            Extent2D extent{};
+            if (!EngineContext::render_system()->capture_frame(captured_rgba, extent)) {
+                if (capture_seq) sequence_ok = false;
+            } else {
+                if (capture_single) {
+                    auto path = config.screenshot_path.empty() ?
+                        (utils::get_engine_path() / "build/test-results" / (std::filesystem::path(config.scene_path).stem().string() + ".png")).string() : config.screenshot_path;
+                    screenshot_taken = save_screenshot_png(path, extent.width, extent.height, captured_rgba);
+                    *out_single_screenshot = captured_rgba;
+                }
+                if (capture_seq) {
+                    RenderTestApp::CapturedFrame item;
+                    item.frame_index = frame_index;
+                    item.width = extent.width;
+                    item.height = extent.height;
+                    if (!config.sequence_dir.empty()) {
+                        char filename[32];
+                        std::snprintf(filename, sizeof(filename), "frame_%03d.png", frame_index);
+                        item.path = config.sequence_dir / filename;
+                        if (!save_screenshot_png(item.path.string(), extent.width, extent.height, captured_rgba)) {
+                            sequence_ok = false;
+                        }
+                    }
+                    if (config.keep_captured_pixels) {
+                        item.rgba = std::move(captured_rgba);
+                    }
+                    out_sequence->push_back(std::move(item));
+                    ++seq_captured;
+                }
             }
         }
-        
     }
-    
-    // Clean up custom RDG build function
+
     if (config.build_rdg_func) {
         EngineContext::render_system()->clear_custom_rdg_build_func();
     }
@@ -299,7 +344,40 @@ bool RenderTestApp::run(const Config& config, std::vector<uint8_t>& out_screensh
     if (out_frames) {
         *out_frames = frames;
     }
-    return frames == config.max_frames && (config.capture_frame == 0 || screenshot_taken);
+
+    const bool single_ok = !out_single_screenshot || config.capture_frame == 0 || screenshot_taken;
+    const bool seq_complete = !out_sequence || (sequence_ok && seq_captured == expected_seq_count);
+    return frames == config.max_frames && single_ok && seq_complete;
+}
+
+} // namespace
+
+bool RenderTestApp::run(const Config& config, std::vector<uint8_t>& out_screenshot_data, int* out_frames) {
+    return run_render_test_internal(config, &out_screenshot_data, nullptr, out_frames);
+}
+
+bool RenderTestApp::run_sequence(const Config& config, std::vector<CapturedFrame>& out_frames, int* out_total_frames) {
+    return run_render_test_internal(config, nullptr, &out_frames, out_total_frames);
+}
+
+ScopedGameProjectMount::ScopedGameProjectMount(const std::filesystem::path& project_dir) {
+    if (auto* am = EngineContext::asset(); am && !project_dir.empty()) {
+        am->init(project_dir);
+        active_ = true;
+    }
+}
+
+ScopedGameProjectMount::~ScopedGameProjectMount() {
+    if (!active_) return;
+    if (auto* world = EngineContext::world()) {
+        world->set_active_scene(nullptr);
+    }
+    if (auto* rs = EngineContext::render_system()) {
+        rs->cleanup_for_test();
+    }
+    if (auto* am = EngineContext::asset(); am && !TestContext::project_dir().empty()) {
+        am->init(TestContext::project_dir());
+    }
 }
 
 } // namespace test_utils

@@ -1,4 +1,4 @@
-#include "cluster_shading.hlsl"
+#include "cluster_shading.hlsli"
 
 static const uint FULL_RATE = 0xe4u; // 1x1: [0, 1, 2, 3]
 static const uint RATE_2X1  = 0xa0u; // 2x1 horizontal merge: [0, 0, 2, 2]
@@ -14,10 +14,12 @@ Texture2D<float4> resolved_albedo : register(t28);
 Texture2D<float4> resolved_normal : register(t29);
 Texture2D<float4> resolved_material : register(t30);
 Texture2D<uint> vrs_rates : register(t31);
+Texture2D<float4> resolved_emission : register(t33);
 RWTexture2D<unorm float4> output_albedo : register(u0);
 RWTexture2D<unorm float4> output_normal : register(u1);
 RWTexture2D<unorm float4> output_material : register(u2);
 RWTexture2D<uint> output_rates : register(u3);
+RWTexture2D<float4> output_emission : register(u4);
 
 uint2 corner_offset(uint corner) {
     return uint2(corner & 1u, corner >> 1);
@@ -31,6 +33,7 @@ struct VrsPixel {
     uint primitive;
     float luma;
     float4 albedo, normal, material;
+    float3 emission;
 };
 
 float perceptual_luma(float4 albedo_ao) {
@@ -45,6 +48,9 @@ VrsPixel read_vrs_pixel(uint2 pixel) {
         sample_value.albedo = resolved_albedo[pixel];
         sample_value.normal = resolved_normal[pixel];
         sample_value.material = resolved_material[pixel];
+        [branch] if (sample_value.material.a > 0.5) {
+            sample_value.emission = resolved_emission[pixel].rgb;
+        }
         sample_value.luma = perceptual_luma(sample_value.albedo);
     }
     return sample_value;
@@ -57,7 +63,9 @@ float pair_contrast_score(VrsPixel a, VrsPixel b) {
     }
     const float3 mat_delta = abs(a.material.rgb - b.material.rgb);
     const float rough_delta = abs(a.normal.a - b.normal.a);
-    if (any(mat_delta > MATERIAL_DELTA_THRESHOLD) || rough_delta > (12.0 / 255.0)) {
+    const float3 emission_delta = abs(a.emission - b.emission);
+    if (any(mat_delta > MATERIAL_DELTA_THRESHOLD) || rough_delta > (12.0 / 255.0) ||
+        any(emission_delta > MATERIAL_DELTA_THRESHOLD * max(1.0, max(a.emission, b.emission)))) {
         return 1e6;
     }
 
@@ -107,11 +115,12 @@ void ClassifyVrsRatesCS(uint2 quad : SV_DispatchThreadID) {
 void store_gbuffer(uint2 pixel, PSOutput surface) {
     output_albedo[pixel] = surface.albedo_ao;
     output_normal[pixel] = surface.normal_roughness;
-    output_material[pixel] = surface.material_emission;
+    output_material[pixel] = surface.material;
+    output_emission[pixel] = surface.emission;
 }
 
 PSOutput empty_gbuffer() {
-    PSOutput surface = {float4(0, 0, 0, 1), float4(0.5, 0.5, 1, 1), float4(0, 0, 0.5, 1)};
+    PSOutput surface = {float4(0, 0, 0, 1), float4(0.5, 0.5, 1, 1), float4(0, 0, 0.5, 0), float4(0, 0, 0, 0)};
     return surface;
 }
 
@@ -119,8 +128,13 @@ uint representative(uint rate, uint corner) {
     return (rate >> (corner * 2)) & 3u;
 }
 
-float shade_vrs_pixel(float2 position, bool packed_vertices) {
-    const uint2 pixel = uint2(position);
+float4 ShadeVrsVS(uint vertex : SV_VertexID) : SV_Position {
+    const float2 uv = float2((vertex << 1) & 2, vertex & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+
+float ShadeVrsPS(float4 position : SV_Position) : SV_Depth {
+    const uint2 pixel = uint2(position.xy);
     const uint2 hit = visible_pixels.Load2(visibility_address(pixel));
     if (hit.x == NO_HIT) {
         store_gbuffer(pixel, empty_gbuffer());
@@ -134,7 +148,7 @@ float shade_vrs_pixel(float2 position, bool packed_vertices) {
     if (leader != corner) return asfloat(hit.y);
 
     PSOutput surface;
-    if (!shade_cluster_pixel(hit.x, position, packed_vertices, surface)) surface = empty_gbuffer();
+    if (!shade_cluster_pixel(hit.x, position.xy, surface)) surface = empty_gbuffer();
     store_gbuffer(pixel, surface);
     if (rate != FULL_RATE) {
         if (corner != 0u) {
@@ -146,12 +160,4 @@ float shade_vrs_pixel(float2 position, bool packed_vertices) {
         }
     }
     return asfloat(hit.y);
-}
-
-float ShadeVrsPS(float4 position : SV_Position) : SV_Depth {
-    return shade_vrs_pixel(position.xy, false);
-}
-
-float ShadePackedVrsPS(float4 position : SV_Position) : SV_Depth {
-    return shade_vrs_pixel(position.xy, true);
 }

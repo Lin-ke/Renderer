@@ -1,5 +1,7 @@
 #include "platform_rhi.h"
 #include "engine/core/utils/profile_probe.h"
+#define USE_PIX
+#include <pix3.h>
 #include <imgui.h>
 #include <imgui_impl_dx12.h>
 #include <algorithm>
@@ -131,6 +133,7 @@ ID3D12GraphicsCommandList* DX12CommandContext::ensure_recording() {
     if (is_recording_) return command_list_.Get();
     auto backend = backend_.lock();
     if (!backend || !command_allocator_ || !command_list_) return nullptr;
+    ProfileCaptureScope capture("DX12BeginNativeCommandList");
     backend->wait_for_fence(submission_fence_);
     backend->prepare_submission();
     if (FAILED(command_allocator_->Reset())) {
@@ -156,6 +159,7 @@ bool DX12CommandContext::close_command_list() {
     if (!is_recording_ || !command_list_) return false;
     is_recording_ = false;
     if (auto backend = backend_.lock()) backend->end_context(this);
+    ProfileCaptureScope capture("DX12CloseNativeCommandList");
     if (FAILED(command_list_->Close())) {
         retained_bindings_.clear();
         ERR(LogDX12Commands, "Close command list failed");
@@ -561,9 +565,9 @@ void DX12CommandContext::dispatch(uint32_t x, uint32_t y, uint32_t z) {
 }
 void DX12CommandContext::trace_rays(uint32_t, uint32_t, uint32_t) { ERR(LogDX12Commands, "DXR is unsupported"); }
 void DX12CommandContext::push_event(const std::string& name, Color3) {
-    if (auto* command = ensure_recording()) command->BeginEvent(0, name.data(), UINT(name.size()));
+    if (auto* command = ensure_recording()) PIXBeginEvent(command, PIX_COLOR_DEFAULT, "%s", name.c_str());
 }
-void DX12CommandContext::pop_event() { if (auto* command = ensure_recording()) command->EndEvent(); }
+void DX12CommandContext::pop_event() { if (auto* command = ensure_recording()) PIXEndEvent(command); }
 
 DX12Fence::DX12Fence(bool signaled, std::shared_ptr<DX12Backend> backend) : signaled_(signaled), backend_(backend) {}
 DX12Fence::~DX12Fence() { destroy(); }

@@ -3,6 +3,7 @@
 #include "engine/core/log/Log.h"
 #include "engine/main/engine_context.h"
 #include "engine/function/render/render_system/render_system.h"
+#include <format>
 
 DEFINE_LOG_TAG(LogSkyboxMaterial, "SkyboxMaterial");
 
@@ -60,16 +61,20 @@ bool SkyboxMaterial::ensure_cube_texture_ready() {
     return is_cube_texture_ready();
 }
 
-bool SkyboxMaterial::bake_cubemap() {
+bool SkyboxMaterial::bake_cubemap(const PanoramaConversion& conversion) {
     auto panorama = get_panorama_texture();
     if (!panorama) return is_cube_texture_ready();
 
     bool baked = false;
     EngineContext::run_device_task([&] {
-        if (!ensure_cube_texture_ready() || !cube_texture_->bake_cubemap()) return;
+        update_cube_texture(conversion);
+        if (!is_cube_texture_ready() || !cube_texture_->bake_cubemap()) return;
         const auto uid = panorama->get_uid();
         if (!uid.is_empty()) {
-            cube_texture_->set_uid(UID::from_hash(uid.to_string() + ":cubemap-v1:" + std::to_string(cube_texture_resolution_)));
+            const auto& direction = conversion.sun_direction;
+            cube_texture_->set_uid(UID::from_hash(std::format("{}:cubemap-v2:{}:{}:{:.9g}:{:.9g}:{:.9g}:{:.9g}:{:.9g}",
+                uid.to_string(), cube_texture_resolution_, static_cast<uint32_t>(conversion.layout), direction.x,
+                direction.y, direction.z, conversion.sun_cone_cosine, conversion.sun_radiance_limit)));
         }
         environment_texture_ = std::move(cube_texture_);
         converter_.reset();
@@ -91,7 +96,7 @@ void SkyboxMaterial::save_asset_deps() {
     AssetLogic::sync(environment_texture_, environment_texture_uid_);
 }
 
-void SkyboxMaterial::update_cube_texture() {
+void SkyboxMaterial::update_cube_texture(const PanoramaConversion& conversion) {
     auto panorama = get_panorama_texture();
     if (!panorama) return;
     
@@ -111,7 +116,7 @@ void SkyboxMaterial::update_cube_texture() {
     }
     
     // Perform conversion
-    cube_texture_ = converter_->convert(panorama, cube_texture_resolution_);
+    cube_texture_ = converter_->convert(panorama, cube_texture_resolution_, conversion);
     
     if (cube_texture_) {
         cube_texture_dirty_ = false;

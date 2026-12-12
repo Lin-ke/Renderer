@@ -8,7 +8,7 @@ cbuffer PerFrame : register(b0) {
     float4x4 view;
     float4x4 proj;
     float3 camera_pos;
-    float _padding;
+    uint linear_output;
     
     float3 light_dir;
     float _padding2;
@@ -201,7 +201,7 @@ float4 PSMain(PSInput input) : SV_TARGET {
     // Face mode: output albedo directly without any lighting (reference: npr_klee_face.frag)
     if (face_mode > 0.5) {
         // Gamma correction for display (render target is UNORM, not sRGB)
-        float3 face_color = pow(base_color, 1.0 / 2.2);
+        float3 face_color = linear_output != 0 ? base_color : pow(base_color, 1.0 / 2.2);
         return float4(face_color, 1.0);
     }
     
@@ -282,7 +282,7 @@ float4 PSMain(PSInput input) : SV_TARGET {
     final_color += emission.rgb;
     
     // Gamma correction
-    final_color = pow(final_color, 1.0 / 2.2);
+    if (linear_output == 0) final_color = pow(final_color, 1.0 / 2.2);
     
     return float4(final_color, 1.0);
 }

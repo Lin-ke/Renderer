@@ -3,7 +3,10 @@
 #include "engine/core/log/Log.h"
 #include "engine/function/asset/asset_manager.h"
 
+#include <algorithm>
+#include <bit>
 #include <cassert>
+#include <cmath>
 #include <utility>
 #include <cereal/archives/binary.hpp>
 #include <cereal/archives/json.hpp>
@@ -28,18 +31,53 @@ void Mesh::on_load() {
 void Mesh::on_save() {
 }
 
+uint64_t Mesh::visibility_geometry_hash() {
+    std::scoped_lock lock(cluster_mutex_);
+    if (!visibility_hash_) {
+        uint64_t hash = 14695981039346656037ull;
+        const auto add = [&](uint32_t value) { hash = (hash ^ value) * 1099511628211ull; };
+        add(uint32_t(position_.size()));
+        add(uint32_t(index_.size()));
+        for (const auto& point : position_) {
+            add(std::bit_cast<uint32_t>(point.x));
+            add(std::bit_cast<uint32_t>(point.y));
+            add(std::bit_cast<uint32_t>(point.z));
+        }
+        for (const auto index : index_) add(index);
+        visibility_hash_ = hash ? hash : 1;
+    }
+    return *visibility_hash_;
+}
+
 std::shared_ptr<const render::MeshClusterGeometry> Mesh::prepare_cluster_geometry() {
     std::scoped_lock lock(cluster_mutex_);
     if (!cluster_geometry_ && bone_index_.empty()) cluster_geometry_ = render::build_mesh_clusters(position_, index_);
-    if (cluster_geometry_ && cluster_geometry_->material_vertices.empty()) {
-        auto& vertices = cluster_geometry_->material_vertices;
-        vertices.resize(position_.size());
-        for (size_t i = 0; i < vertices.size(); ++i) {
-            if (i < normal_.size()) vertices[i].normal = normal_[i];
-            if (i < tex_coord_.size()) vertices[i].uv = tex_coord_[i];
-            if (i < tangent_.size()) vertices[i].tangent = tangent_[i];
+    if (!cluster_geometry_ || cluster_geometry_->material_vertices) return cluster_geometry_;
+
+    const auto fits_snorm10 = [](Vec3 value) {
+        constexpr float limit = 1.00001f;
+        return std::abs(value.x) <= limit && std::abs(value.y) <= limit && std::abs(value.z) <= limit;
+    };
+    const auto pack_snorm10 = [](Vec3 value) {
+        const auto field = [](float component) {
+            return uint32_t(int32_t(std::round(std::clamp(component, -1.0f, 1.0f) * 511.0f))) & 1023u;
+        };
+        return field(value.x) | (field(value.y) << 10) | (field(value.z) << 20);
+    };
+    std::vector<render::ClusterMaterialVertex> vertices;
+    vertices.reserve(position_.size());
+    for (size_t i = 0; i < position_.size(); ++i) {
+        const Vec3 normal = i < normal_.size() ? normal_[i] : Vec3(0, 0, 0);
+        const Vec4 tangent = i < tangent_.size() ? tangent_[i] : Vec4(0, 0, 0, 1);
+        const float sign = tangent.w;
+        if (!fits_snorm10(normal) || !fits_snorm10(tangent.xyz()) || (sign != -1 && sign != 0 && sign != 1)) {
+            cluster_geometry_->material_vertices.emplace();
+            return cluster_geometry_;
         }
+        const auto uv = i < tex_coord_.size() ? tex_coord_[i] : Vec2(0, 0);
+        vertices.push_back({pack_snorm10(normal), pack_snorm10(tangent.xyz()) | ((uint32_t(int32_t(sign)) & 3u) << 30), uv});
     }
+    cluster_geometry_->material_vertices = std::move(vertices);
     return cluster_geometry_;
 }
 
@@ -92,6 +130,7 @@ void Mesh::set_data(
     {
         std::scoped_lock lock(cluster_mutex_);
         cluster_geometry_.reset();
+        visibility_hash_.reset();
         position_ = positions;
         normal_ = normals;
         tangent_ = tangents;
@@ -173,6 +212,7 @@ void Mesh::merge(const Mesh& other) {
     {
         std::scoped_lock lock(cluster_mutex_);
         cluster_geometry_.reset();
+        visibility_hash_.reset();
         const auto vertex_offset = static_cast<uint32_t>(position_.size());
 
         position_.insert(position_.end(), other.position_.begin(), other.position_.end());

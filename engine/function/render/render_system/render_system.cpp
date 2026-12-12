@@ -4,10 +4,19 @@
 #include "engine/core/os/thread_pool.h"
 #include "engine/function/render/render_pass/draw_material.h"
 #include "engine/function/render/render_resource/skybox_material.h"
+#include "engine/function/render/render_resource/precomputed_visibility.h"
+#include "engine/function/render/render_pass/directional_shadow_pass.h"
+#include "engine/function/render/render_pass/area_shadow_cache.h"
+#include "engine/function/render/render_pass/reflection_probe_cache.h"
+#include "engine/function/render/render_pass/hdr_display_pass.h"
+#include "engine/function/render/render_pass/temporal_aa_pass.h"
+#include "engine/function/render/render_pass/transmission_pass.h"
 #include "engine/core/utils/profiler.h"
+#include "engine/core/utils/profile_probe.h"
 #include "engine/core/utils/profiler_widget.h"
 #include "engine/function/framework/component/camera_component.h"
 #include "engine/function/framework/component/directional_light_component.h"
+#include "engine/function/framework/component/area_light_component.h"
 #include "engine/function/framework/component/mesh_renderer_component.h"
 #include "engine/function/render/render_resource/model.h"
 #include "engine/function/framework/component/point_light_component.h"
@@ -27,6 +36,7 @@
 
 
 #include <algorithm>
+#include <cmath>
 #include <mutex>
 #include <unordered_map>
 
@@ -95,6 +105,9 @@ static std::string get_entity_name(Entity *entity) {
 void RenderSystem::init(void *window_handle) {
 	PROFILE_SCOPE("RenderSystem::init");
 	INFO(LogRenderSystem, "RenderSystem Initialized");
+	register_comparison_toggle("render.bloom.enabled", bloom_settings_.enabled);
+	register_comparison_toggle("render.temporal_aa", temporal_aa_enabled_);
+	register_comparison_toggle("render.hdr_sharpening", hdr_sharpening_enabled_);
 
 	native_window_handle_ = window_handle;
 
@@ -314,13 +327,20 @@ void RenderSystem::init_passes() {
 
     bloom_pass_ = std::make_shared<render::BloomPass>();
     bloom_pass_->init();
-    gpu_driven_pass_ = std::make_shared<render::GpuDrivenPass>();
-    if (!gpu_driven_pass_->init()) {
-        ERR(LogRenderSystem, "GPU Driven pass initialization failed");
-        gpu_driven_pass_.reset();
-    }
+    shadow_rasterizer_ = std::make_shared<render::ShadowMapRasterizer>();
+    shadow_rasterizer_->init();
+    directional_shadow_fallback_cache_ = std::make_unique<render::DirectionalShadowFallbackCache>();
+    area_shadow_cache_ = std::make_shared<render::AreaShadowCache>();
+    reflection_probe_cache_ = std::make_shared<render::ReflectionProbeCache>();
+    hdr_display_pass_ = std::make_shared<render::HDRDisplayPass>();
+    hdr_display_pass_->init(get_color_format());
+    temporal_aa_pass_ = std::make_unique<render::TemporalAAPass>();
+    if (!temporal_aa_pass_->init()) temporal_aa_pass_.reset();
+    temporal_jitter_ = render::TemporalAAPass::default_jitter_pattern();
+    transmission_pass_ = std::make_shared<render::TransmissionPass>();
+    transmission_pass_->init();
     gpu_cluster_pass_ = std::make_shared<render::GpuClusterPass>();
-    if (!gpu_cluster_pass_->init(back_buffer_info_.format, get_depth_format())) gpu_cluster_pass_.reset();
+    if (!gpu_cluster_pass_->init(get_depth_format())) gpu_cluster_pass_.reset();
 
 	if (editor_ui_pass_->is_ready()) {
 		INFO(LogRenderSystem, "EditorUIPass initialized successfully");
@@ -360,21 +380,10 @@ std::shared_ptr<ImDrawData> RenderSystem::build_editor_ui(Scene* scene, CameraCo
 	ImGui::Checkbox("Depth Prepass", &enable_depth_prepass_);
 	ImGui::Checkbox("PBR Pass", &enable_pbr_pass_);
 	ImGui::Checkbox("NPR Pass", &enable_npr_pass_);
-    ImGui::Checkbox("GPU Driven (solid color)", &enable_gpu_driven_);
-    if (gpu_driven_pass_ && gpu_driven_pass_->supports_gbuffer()) {
-        ImGui::Checkbox("GPU Driven (PBR GBuffer)", &enable_gpu_driven_gbuffer_);
-    }
-    if (supports_cluster_raster()) ImGui::Checkbox("Cluster hybrid raster (PBR)", &enable_gpu_clusters_);
-    if (enable_gpu_clusters_) {
+    if (supports_cluster_raster()) {
         ImGui::DragFloat("Cluster LOD error (px)", &cluster_raster_options_.lod_pixel_error,
             0.05f, 0.0f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-        ImGui::Checkbox("Cluster packed attributes", &cluster_raster_options_.packed_material_vertices);
-        ImGui::Checkbox("Cluster software VRS", &cluster_raster_options_.software_vrs);
-        ImGui::Checkbox("Cluster hardware triangle bins", &cluster_raster_options_.hardware_triangle_bins);
     }
-    if (enable_gpu_driven_gbuffer_ && enable_depth_prepass_ && gpu_driven_pass_ && gpu_driven_pass_->supports_hi_z())
-        ImGui::Checkbox("Hi-Z occlusion culling", &enable_gpu_hi_z_);
-    if (enable_gpu_driven_) ImGui::Checkbox("Object ID colors", &gpu_driven_debug_colors_);
 	ImGui::Checkbox("Skybox Pass", &enable_skybox_pass_);
 	ImGui::Checkbox("Depth Visualize", &enable_depth_visualize_);
     ImGui::Checkbox("Bloom", &bloom_settings_.enabled);
@@ -487,6 +496,45 @@ std::shared_ptr<ImDrawData> RenderSystem::build_editor_ui(Scene* scene, CameraCo
     return draw_data;
 }
 
+void RenderSystem::prepare_temporal_camera(RenderPacket& packet, const Scene* scene, const CameraComponent* camera) {
+    auto& history = temporal_history_;
+    if (!temporal_aa_enabled_ || !temporal_aa_ready() || temporal_jitter_.empty() || !scene || !packet.camera || packet.wireframe) {
+        history.frame_id = UINT64_MAX;
+        return;
+    }
+    auto& current = *packet.camera;
+    const auto draw_state = [](const render::DrawBatch& batch) {
+        return TemporalDraw{batch.object_id, batch.vertex_buffer, batch.index_buffer,
+            batch.index_count, batch.index_offset, batch.model_matrix};
+    };
+    const bool draws_changed = !std::ranges::equal(packet.instances, history.draws, std::equal_to{}, draw_state);
+    if (draws_changed) {
+        history.draws.clear();
+        history.draws.reserve(packet.instances.size());
+        for (const auto& batch : packet.instances) history.draws.push_back(draw_state(batch));
+    }
+    // Static meshes use depth reprojection. Rigid geometry edits invalidate that history.
+    const auto displacement = current.position - history.view.position;
+    const bool reset = history.frame_id == UINT64_MAX || history.frame_id + 1 != packet.frame_id ||
+        history.scene != scene || history.camera != camera || draws_changed || current.projection != history.view.projection ||
+        displacement.dot(displacement) > 4.0f || current.view.col(2).xyz().dot(history.view.view.col(2).xyz()) < 0.75f;
+    if (reset) history.jitter_phase = 0;
+    const auto jitter = temporal_jitter_[history.jitter_phase];
+    history.jitter_phase = (history.jitter_phase + 1) % temporal_jitter_.size();
+    const auto& previous = reset ? current : history.view;
+    const float sharpen = hdr_sharpening_enabled_ ? temporal_aa_sharpening_ : 0.0f;
+    packet.temporal_aa = RenderTemporalAA{current, previous.view * previous.projection, jitter, sharpen, reset};
+    history.scene = scene;
+    history.camera = camera;
+    history.frame_id = packet.frame_id;
+    history.view = current;
+    packet.supersampling = false;
+    Mat4 translation = Mat4::Identity();
+    translation(3, 0) = -2.0f * jitter.x / back_buffer_info_.extent.width;
+    translation(3, 1) = 2.0f * jitter.y / back_buffer_info_.extent.height;
+    current.projection = current.projection * translation;
+}
+
 RenderPacket RenderSystem::make_render_packet(Scene* scene, CameraComponent* camera, uint64_t frame_id) {
     auto context = ProfileSession::context(); context.frame_id = frame_id;
     ProfileContextScope scope(context);
@@ -510,19 +558,29 @@ RenderPacket RenderSystem::make_render_packet(Scene* scene, CameraComponent* cam
     packet.depth_prepass = enable_depth_prepass_;
     packet.pbr = enable_pbr_pass_;
     packet.npr = enable_npr_pass_;
-    packet.gpu_driven = enable_gpu_driven_;
-    packet.gpu_driven_gbuffer = enable_gpu_driven_gbuffer_;
-    packet.gpu_hi_z = enable_gpu_hi_z_;
-    packet.gpu_clusters = enable_gpu_clusters_ && supports_cluster_raster();
     packet.cluster_raster_options = cluster_raster_options_;
-    packet.gpu_driven_debug_colors = gpu_driven_debug_colors_;
     packet.wireframe = wireframe_mode_;
     packet.visualize_depth = show_ui_ && enable_depth_visualize_;
     packet.visualize_graph = show_ui_ && show_rdg_visualizer_;
     packet.bloom = bloom_settings_;
+    packet.display_exposure_ev = display_exposure_ev_;
+    packet.supersampling = supersampling_;
+    packet.diffuse_bounce_strength = diffuse_bounce_strength_;
+    packet.cluster_directional_shadows = cluster_directional_shadows_;
+    packet.virtual_directional_shadows = virtual_directional_shadows_;
+    packet.ambient_occlusion_strength = ambient_occlusion_strength_;
+    packet.ambient_occlusion_mode = ambient_occlusion_mode_;
+    packet.distant_normal_filter = distant_normal_filter_;
+    packet.area_shadows = area_shadows_enabled_;
+    packet.transmission_sky_reflections = transmission_sky_reflections_;
+    packet.reflection_probes = reflection_probes_;
 
+    last_pvs_rejected_ = 0;
+    const bool use_pvs = precomputed_visibility_ && scene && packet.camera && packet.pbr && !packet.wireframe &&
+        precomputed_visibility_->matches_scene(scene->get_uid());
     if (mesh_manager_) {
-        mesh_manager_->collect_draw_batches(scene, packet.instances, nullptr, packet.gpu_clusters);
+        const bool use_clusters = supports_cluster_raster() && packet.pbr && packet.camera && !packet.wireframe;
+        mesh_manager_->collect_draw_batches(scene, packet.instances, nullptr, use_clusters, use_pvs);
         std::unordered_map<const Material*, std::shared_ptr<const render::DrawMaterial>> materials;
         for (auto& instance : packet.instances) {
             if (!instance.material) continue;
@@ -535,6 +593,17 @@ RenderPacket RenderSystem::make_render_packet(Scene* scene, CameraComponent* cam
         }
     }
 
+    prepare_temporal_camera(packet, scene, camera);
+    if (use_pvs) {
+        PROFILE_SCOPE("PrecomputedVisibility");
+        const auto& projection = packet.camera->projection;
+        const float max_x = (1.0f + std::abs(projection.m[2][0])) / std::abs(projection.m[0][0]);
+        const float max_y = (1.0f + std::abs(projection.m[2][1])) / std::abs(projection.m[1][1]);
+        const float near_radius = packet.camera->near_plane * std::sqrt(1.0f + max_x * max_x + max_y * max_y);
+        if (projection.m[2][3] == 1.0f && near_radius < render::pvs_near_guard) {
+            last_pvs_rejected_ = precomputed_visibility_->apply(packet.camera->position, packet.instances);
+        }
+    }
     if (!scene) return packet;
     bool has_main_light = false;
     for (const auto& entity : scene->entities_) {
@@ -546,6 +615,7 @@ RenderPacket RenderSystem::make_render_packet(Scene* scene, CameraComponent* cam
                 packet.lights.direction = direction;
                 packet.lights.color = light->get_color();
                 packet.lights.intensity = light->get_intensity();
+                packet.lights.cast_shadow = directional_shadows_ && light->cast_shadow();
                 has_main_light = true;
             } else {
                 render::ShaderLightData data{};
@@ -566,6 +636,23 @@ RenderPacket RenderSystem::make_render_packet(Scene* scene, CameraComponent* cam
         }
     }
 
+    for (const auto* light : scene->get_components<AreaLightComponent>()) {
+        const auto* transform = light->get_owner()->get_component<TransformComponent>();
+        if (!transform || !light->enable() || !(light->get_radius() > 0.0f)) continue;
+        const auto world = transform->get_world_matrix();
+        render::ShaderLightData data{};
+        data.position = world.row(3).xyz();
+        data.direction = world.row(2).xyz().normalized();
+        data.color = light->get_radiance();
+        data.intensity = 1.0f;
+        data.radius = light->get_radius();
+        data.shadow_flags = uint32_t(light->casts_contact_shadow());
+        data.type = static_cast<uint32_t>(light->is_disk() ? render::LightType::Disk : render::LightType::Sphere);
+        packet.lights.additional.push_back(data);
+    }
+
+    if (!has_main_light && !packet.lights.additional.empty()) packet.lights.intensity = 0.0f;
+
     if (enable_skybox_pass_ && packet.camera && skybox_pass_ && skybox_pass_->is_ready()) {
         for (auto* skybox : scene->get_components<SkyboxComponent>()) {
             auto material = skybox->get_material();
@@ -577,6 +664,10 @@ RenderPacket RenderSystem::make_render_packet(Scene* scene, CameraComponent* cam
                 packet.skyboxes.push_back({cube->texture_, material->get_intensity(), skybox->get_skybox_scale()});
             }
         }
+    }
+    if (environment_lighting_enabled_ && packet.pbr && !packet.skyboxes.empty()) {
+        const auto& sky = packet.skyboxes.front();
+        packet.environment = environment_lighting_.prepare(sky.texture, sky.intensity);
     }
     if (light_manager_) light_manager_->tick(static_cast<uint32_t>(frame_id % FRAMES_IN_FLIGHT));
     return packet;
@@ -591,32 +682,66 @@ std::optional<RenderSystem::CompiledFrame> RenderSystem::build_frame(const Rende
     auto& rdg = *graph;
     const Extent2D extent{back_buffer_info_.extent.width, back_buffer_info_.extent.height};
     const auto back_buffer = rdg.create_texture("BackBuffer").import(back_buffer_info_, RESOURCE_STATE_PRESENT).finish();
-    auto color = back_buffer;
+    auto display = back_buffer;
     if (packet.bloom.enabled) {
-        color = rdg.create_texture("SceneColor").extent(back_buffer_info_.extent)
+        display = rdg.create_texture("SceneColor").extent(back_buffer_info_.extent)
             .format(back_buffer_info_.format).allow_render_target().finish();
     }
-    const auto depth = rdg.create_texture("Depth").import(depth_texture_, RESOURCE_STATE_COMMON).finish();
+    const bool has_transmission = packet.pbr && std::ranges::any_of(packet.instances, [](const render::DrawBatch& batch) {
+        return batch.material_snapshot && batch.material_snapshot->transmission.has_value();
+    });
+    const bool supersample = packet.supersampling && packet.camera && !packet.wireframe;
+    const Extent2D render_extent = supersample ? Extent2D{extent.width * 2, extent.height * 2} : extent;
+    const Extent3D render_texture_extent{render_extent.width, render_extent.height, 1};
+    const float diffuse_bounce_strength = packet.pbr ? packet.diffuse_bounce_strength : 0.0f;
+    const bool linear_hdr = packet.camera && !packet.wireframe &&
+        (packet.temporal_aa || supersample || has_transmission || packet.display_exposure_ev.has_value() || diffuse_bounce_strength > 0.0f);
+    const auto color = linear_hdr ? rdg.create_texture("SceneLinearHDR").extent(render_texture_extent)
+        .format(HDR_COLOR_FORMAT).allow_render_target().finish() : display;
+    const auto depth = supersample ? rdg.create_texture("Depth").extent(render_texture_extent)
+        .format(DEPTH_FORMAT).allow_depth_stencil().finish() :
+        rdg.create_texture("Depth").import(depth_texture_, RESOURCE_STATE_COMMON).finish();
+    const auto* environment = packet.environment ? &*packet.environment : nullptr;
+    auto lights = packet.lights;
+    render::AreaShadowMap area_map;
+    std::shared_ptr<const render::AreaShadowFrame> area_shadow;
+    if (packet.pbr && packet.camera && !packet.wireframe && packet.area_shadows && shadow_rasterizer_->is_ready()) {
+        area_shadow = render::AreaShadowCache::declare(rdg, lights.additional, packet.instances, area_map);
+    }
+    const auto* area_shadow_map = area_shadow ? &area_map : nullptr;
 
     std::shared_ptr<render::GpuClusterFrame> cluster_scene;
     render::GBufferOutputHandles cluster_gbuffer{};
-    if (packet.gpu_clusters && packet.pbr && packet.camera && !packet.wireframe && gpu_cluster_pass_) {
+    const bool has_directional_shadow = packet.pbr && packet.camera && packet.lights.cast_shadow && packet.lights.intensity > 0.0f;
+    const bool cluster_shadow = has_directional_shadow && (packet.cluster_directional_shadows || packet.virtual_directional_shadows);
+    if (gpu_cluster_pass_ && packet.pbr && packet.camera && !packet.wireframe) {
         cluster_scene = gpu_cluster_pass_->build(rdg, packet.instances, packet.camera->view * packet.camera->projection,
-            color, depth, extent, packet.cluster_raster_options, packet.frame_id, &cluster_gbuffer);
+            depth, render_extent, cluster_gbuffer, packet.cluster_raster_options, packet.frame_id, cluster_shadow);
     }
-    std::shared_ptr<render::GpuSceneFrame> gpu_scene;
-    render::GBufferOutputHandles gpu_gbuffer{};
-    if (!cluster_scene && packet.gpu_driven_gbuffer && packet.pbr && packet.camera && !packet.wireframe && gpu_driven_pass_) {
-        const auto& camera = *packet.camera;
-        gpu_scene = gpu_driven_pass_->build_gbuffer(rdg, packet.instances, camera.view, camera.projection,
-            depth, extent, packet.depth_prepass, gpu_gbuffer, packet.gpu_hi_z);
+    std::optional<render::DirectionalShadowMap> shadow;
+    std::function<void(RDGTextureHandle)> build_virtual_shadow;
+    if (has_directional_shadow) {
+        const auto& shadow_camera = packet.temporal_aa ? packet.temporal_aa->unjittered_camera : *packet.camera;
+        const bool virtual_shadow = packet.virtual_directional_shadows && cluster_scene &&
+            gpu_cluster_pass_->can_build_virtual_shadow(*cluster_scene);
+        auto* shadow_clusters = packet.cluster_directional_shadows || virtual_shadow ? cluster_scene.get() : nullptr;
+        shadow = shadow_rasterizer_->build_directional(rdg, packet.instances, shadow_camera, packet.lights.direction,
+            gpu_cluster_pass_.get(), shadow_clusters, virtual_shadow, !custom_rdg_build_func_);
+        if (shadow && shadow->clipmap) {
+            const auto inverse_view_projection = (packet.camera->view * packet.camera->projection).inverse();
+            build_virtual_shadow = [&, inverse_view_projection](RDGTextureHandle receiver_depth) {
+                shadow->virtual_map = gpu_cluster_pass_->add_virtual_shadow(rdg, *cluster_scene, receiver_depth,
+                    inverse_view_projection, *shadow->clipmap);
+            };
+        }
     }
-    if (!cluster_scene && !gpu_scene) {
+    const auto* shadow_map = shadow ? &*shadow : nullptr;
+    if (!cluster_scene) {
         rdg.create_render_pass("ClearPass")
             .color(0, color, ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, Color4{0.0f, 0.0f, 0.0f, 1.0f})
-            .execute([extent](RDGPassContext context) {
-                context.command->set_viewport({0, 0}, {extent.width, extent.height});
-                context.command->set_scissor({0, 0}, {extent.width, extent.height});
+            .execute([render_extent](RDGPassContext context) {
+                context.command->set_viewport({0, 0}, {render_extent.width, render_extent.height});
+                context.command->set_scissor({0, 0}, {render_extent.width, render_extent.height});
             })
             .finish();
     }
@@ -627,20 +752,15 @@ std::optional<RenderSystem::CompiledFrame> RenderSystem::build_frame(const Rende
             if (!gpu_cluster_pass_->can_shade(batch)) regular_batches.push_back(batch);
         }
         mesh_manager_->prepare_batches(regular_batches, &camera);
-        if (custom_rdg_build_func_) custom_rdg_build_func_(rdg, packet);
-        mesh_manager_->build_rdg(rdg, color, depth, camera, packet.lights, true, packet.npr, &cluster_gbuffer);
+        if (custom_rdg_build_func_) {
+            // A custom pass can change the scene depth after the cluster pyramid was built.
+            cluster_gbuffer.cluster_occlusion_hi_z.reset();
+            custom_rdg_build_func_(rdg, packet);
+        }
+        mesh_manager_->build_rdg(rdg, color, depth, camera, lights, true, packet.npr,
+            &cluster_gbuffer, shadow_map, environment, diffuse_bounce_strength, area_shadow_map,
+            packet.ambient_occlusion_strength, packet.distant_normal_filter, build_virtual_shadow, packet.ambient_occlusion_mode);
         if (!packet.skyboxes.empty()) skybox_pass_->build(rdg, color, depth, camera.view, camera.projection, packet.skyboxes);
-    } else if (gpu_scene) {
-        const auto& camera = *packet.camera;
-        if (custom_rdg_build_func_) custom_rdg_build_func_(rdg, packet);
-        mesh_manager_->build_deferred_lighting(rdg, color, gpu_gbuffer, camera, packet.lights);
-        if (!packet.skyboxes.empty()) skybox_pass_->build(rdg, color, depth, camera.view, camera.projection, packet.skyboxes);
-    } else if (packet.gpu_driven && packet.camera) {
-        if (!gpu_driven_pass_) return std::nullopt;
-        gpu_scene = gpu_driven_pass_->build(rdg, packet.instances, packet.camera->view * packet.camera->projection,
-            color, depth, extent, packet.gpu_driven_debug_colors);
-        if (!gpu_scene) return std::nullopt;
-        if (custom_rdg_build_func_) custom_rdg_build_func_(rdg, packet);
     } else {
         {
             PROFILE_SCOPE("RenderSystem_Managers");
@@ -648,7 +768,7 @@ std::optional<RenderSystem::CompiledFrame> RenderSystem::build_frame(const Rende
         }
         if (packet.camera) {
             const auto& camera = *packet.camera;
-            if (packet.depth_prepass && depth_prepass_) {
+            if ((packet.depth_prepass || supersample || packet.temporal_aa || (linear_hdr && has_transmission)) && depth_prepass_) {
                 depth_prepass_->set_per_frame_data(camera.view, camera.projection);
                 depth_prepass_->build(rdg, depth, mesh_manager_->get_current_batches());
             }
@@ -656,12 +776,44 @@ std::optional<RenderSystem::CompiledFrame> RenderSystem::build_frame(const Rende
             if (custom_rdg_build_func_) custom_rdg_build_func_(rdg, packet);
             if (packet.pbr || packet.npr) {
                 mesh_manager_->set_wireframe(packet.wireframe);
-                mesh_manager_->build_rdg(rdg, color, depth, camera, packet.lights, packet.pbr, packet.npr);
+                mesh_manager_->build_rdg(rdg, color, depth, camera, lights, packet.pbr, packet.npr,
+                    nullptr, shadow_map, environment, diffuse_bounce_strength, area_shadow_map,
+                    packet.ambient_occlusion_strength, packet.distant_normal_filter, {}, packet.ambient_occlusion_mode);
             }
             if (!packet.skyboxes.empty()) skybox_pass_->build(rdg, color, depth, camera.view, camera.projection, packet.skyboxes);
         }
     }
-    if (packet.bloom.enabled && !bloom_pass_->build(rdg, color, back_buffer, extent, packet.bloom)) {
+    std::shared_ptr<render::TransmissionFrame> transmission;
+    std::shared_ptr<const render::ReflectionProbeFrame> reflection_probes;
+    std::shared_ptr<render::TemporalAAFrame> temporal_aa;
+    if (linear_hdr) {
+        auto resolved = std::optional{color};
+        std::optional<RDGTextureHandle> nearest_glass_depth;
+        if (has_transmission) {
+            render::ReflectionProbeMap probes;
+            reflection_probes = render::ReflectionProbeCache::declare(rdg, packet.reflection_probes, packet.instances, lights, probes);
+            resolved = transmission_pass_->build(rdg, color, depth, render_extent, *packet.camera, packet.instances, transmission,
+                reflection_probes ? &probes : nullptr, packet.transmission_sky_reflections ? environment : nullptr,
+                packet.temporal_aa ? &nearest_glass_depth : nullptr);
+            if (!transmission) reflection_probes.reset();
+        }
+        if (!resolved) return std::nullopt;
+        if (packet.temporal_aa) {
+            const auto& temporal = *packet.temporal_aa;
+            temporal_aa = temporal_aa_pass_->build(rdg, *resolved, depth, nearest_glass_depth, extent,
+                (packet.camera->view * packet.camera->projection).inverse(), temporal.previous_view_projection,
+                packet.camera->position, temporal.jitter, temporal.reset, packet.frame_id,
+                packet.display_exposure_ev.value_or(0.0f));
+            if (!temporal_aa) return std::nullopt;
+            resolved = temporal_aa->output;
+        }
+        const float sharpen = packet.temporal_aa ? packet.temporal_aa->sharpen_strength : 0.0f;
+        if (!hdr_display_pass_->build(rdg, *resolved, display, extent,
+            packet.display_exposure_ev.value_or(0.0f), supersample, sharpen)) {
+            return std::nullopt;
+        }
+    }
+    if (packet.bloom.enabled && !bloom_pass_->build(rdg, display, back_buffer, extent, packet.bloom)) {
         return std::nullopt;
     }
     std::optional<RDGTextureHandle> depth_preview;
@@ -675,14 +827,15 @@ std::optional<RenderSystem::CompiledFrame> RenderSystem::build_frame(const Rende
     if (packet.ui && editor_ui_pass_) {
         editor_ui_pass_->build(rdg, back_buffer, extent, packet.ui, depth_preview.value_or(depth));
     }
-    rdg.set_texture_final_state(depth, RESOURCE_STATE_COMMON);
+    if (!supersample) rdg.set_texture_final_state(depth, RESOURCE_STATE_COMMON);
     rdg.set_texture_final_state(back_buffer, RESOURCE_STATE_PRESENT);
 
     if (!rdg.compile()) return std::nullopt;
     if (packet.visualize_graph) capture_rdg_info(rdg);
     return CompiledFrame{std::move(graph), back_buffer,
-        packet.frame_id, (gpu_scene || cluster_scene) ? 0 : mesh_manager_->get_current_batches().size(), packet.profile_operation_id, packet.profile_generation,
-        0, std::move(gpu_scene), std::move(cluster_scene)};
+        packet.frame_id, cluster_scene ? 0 : mesh_manager_->get_current_batches().size(), packet.profile_operation_id, packet.profile_generation,
+        0, std::move(cluster_scene), std::move(transmission), std::move(area_shadow), std::move(reflection_probes),
+        std::move(temporal_aa), shadow ? std::move(shadow->fallback) : nullptr};
 }
 
 void RenderSystem::capture_rdg_info(RDGBuilder &builder) {
@@ -821,6 +974,12 @@ void RenderSystem::capture_rdg_info(RDGBuilder &builder) {
 	}
 }
 
+void RenderSystem::set_transmission_reflection_probes(std::span<const Vec3> positions, bool use_environment) {
+    positions = positions.first(std::min(positions.size(), size_t{render::ReflectionProbeMap::max_probes}));
+    reflection_probes_.assign(positions.begin(), positions.end());
+    transmission_sky_reflections_ = use_environment;
+}
+
 bool RenderSystem::tick(const RenderPacket& packet) {
     auto frame = build_frame(packet);
     return frame && execute_frame(std::move(*frame));
@@ -828,6 +987,7 @@ bool RenderSystem::tick(const RenderPacket& packet) {
 
 bool RenderSystem::execute_frame(CompiledFrame frame) {
     ProfileContextScope profile_scope({frame.frame_id, frame.profile_operation_id});
+    ProfileCaptureScope capture_frame("RenderSystem_DeviceFrame");
     if (frame.profile_queued_at) ProfileSession::instance().record("DeviceQueue", frame.profile_queued_at,
         CpuProfiler::get_timestamp(), ProfileSession::context(), frame.profile_generation);
     PROFILE_FUNCTION();
@@ -839,30 +999,65 @@ bool RenderSystem::execute_frame(CompiledFrame frame) {
         resource.fence->wait();
     }
     collect_completed_frames();
-    if (frame.cluster_scene && !gpu_cluster_pass_->prepare(*frame.cluster_scene, *frame.graph, frame_slot)) {
-        ERR(LogRenderSystem, "Failed to prepare Cluster Scene for frame {}", frame.frame_id);
+    const uint64_t resource_serial = next_resource_serial_++;
+    rdg_resource_pool_.begin_frame(resource_serial, completed_resource_serial_);
+    RDGExecution scene(*frame.graph, frame_slot, &rdg_resource_pool_);
+    if (frame.cluster_scene) {
+        ProfileCaptureScope scope("RenderSystem_PrepareCluster");
+        if (!gpu_cluster_pass_->prepare(*frame.cluster_scene, scene, frame_slot)) {
+            ERR(LogRenderSystem, "Failed to prepare Cluster Scene for frame {}", frame.frame_id);
+            return false;
+        }
+    }
+    if (frame.transmission && !transmission_pass_->prepare(*frame.transmission, scene)) {
+        ERR(LogRenderSystem, "Failed to prepare transmission for frame {}", frame.frame_id);
         return false;
     }
-    if (auto immediate = backend_->get_immediate_command()) immediate->submit_pending();
-    if (frame.gpu_scene && !gpu_driven_pass_->prepare(*frame.gpu_scene, *frame.graph, frame_slot)) {
-        ERR(LogRenderSystem, "Failed to prepare GPU Scene for frame {}", frame.frame_id);
+    if (frame.temporal_aa && !temporal_aa_pass_->prepare(*frame.temporal_aa, scene)) {
+        ERR(LogRenderSystem, "Failed to prepare Temporal AA for frame {}", frame.frame_id);
+        return false;
+    }
+    if (auto immediate = backend_->get_immediate_command()) {
+        ProfileCaptureScope scope("RenderSystem_SubmitPendingUploads");
+        immediate->submit_pending();
+    }
+    if (frame.directional_shadow_fallback) {
+        if (!directional_shadow_fallback_cache_->prepare(*frame.directional_shadow_fallback, scene, backend_)) {
+            ERR(LogRenderSystem, "Failed to prepare directional shadow fallback for frame {}", frame.frame_id);
+            return false;
+        }
+    } else {
+        directional_shadow_fallback_cache_->clear();
+    }
+    if (frame.area_shadow && !area_shadow_cache_->prepare(frame.area_shadow, scene, *shadow_rasterizer_, queue_)) {
+        ERR(LogRenderSystem, "Failed to prepare area shadows for frame {}", frame.frame_id);
+        return false;
+    }
+    if (frame.reflection_probes && !reflection_probe_cache_->prepare(frame.reflection_probes, scene, queue_,
+        frame.area_shadow ? area_shadow_cache_->atlas() : nullptr)) {
+        ERR(LogRenderSystem, "Failed to prepare reflection probes for frame {}", frame.frame_id);
         return false;
     }
     auto back_buffer = swapchain_->get_new_frame(nullptr, resource.start_semaphore);
-    if (!frame.graph->bind_external_texture(frame.back_buffer, back_buffer)) {
+    if (!scene.bind_external_texture(frame.back_buffer, back_buffer)) {
         ERR(LogRenderSystem, "Failed to bind the back buffer for frame {}", frame.frame_id);
         return false;
     }
 
+    std::vector<RDGQueueCommands> async_steps;
     if (compute_pool_ && frame.graph->has_async_compute()) {
-        if (!submit_async_frame(*frame.graph, frame_slot)) return false;
+        PROFILE_SCOPE("RenderSystem_SceneRender");
+        if (!scene.record_async_pipeline(async_steps)) return false;
+    }
+    if (!async_steps.empty()) {
+        if (!submit_async_frame(async_steps, frame_slot)) return false;
     } else {
         const auto pass_count = frame.graph->get_execution_passes().size();
         const size_t batch_count = std::clamp(pass_count, size_t{1}, resource.commands.size());
         const std::span batches(recorded_batches_.data(), batch_count);
         {
             PROFILE_SCOPE("RenderSystem_SceneRender");
-            if (!frame.graph->prepare_pipeline(frame_slot, [&](uint32_t index) {
+            if (!scene.prepare_pipeline([&](uint32_t index) {
                 return batches[std::min(size_t(index) * batch_count / std::max(pass_count, size_t{1}), batch_count - 1)];
             })) {
                 for (const auto& batch : batches) batch->reset();
@@ -874,8 +1069,11 @@ bool RenderSystem::execute_frame(CompiledFrame frame) {
         PROFILE_SCOPE("RenderSystem_Submit");
         if (!queue_->submit(contexts, resource.fence)) return false;
     }
+    scene.recycle_submitted();
+    directional_shadow_fallback_cache_->publish_submitted(frame.directional_shadow_fallback);
 
     if (frame.cluster_scene) gpu_cluster_pass_->publish_history(*frame.cluster_scene);
+    if (frame.temporal_aa) temporal_aa_pass_->publish_history(*frame.temporal_aa);
     last_rendered_texture_ = std::move(back_buffer);
     {
         PROFILE_SCOPE("RenderSystem_Present");
@@ -888,14 +1086,16 @@ bool RenderSystem::execute_frame(CompiledFrame frame) {
     next_frame_slot_ = (frame_slot + 1) % FRAMES_IN_FLIGHT;
     pending_gpu_frames_.push_back({{frame.visible_batches, 0, frame.frame_id, 0,
         float(double(CpuProfiler::get_timestamp() - device_start) * 1000.0 / CpuProfiler::get_cpu_frequency())},
-        resource.fence, frame.profile_generation});
+        resource.fence, frame.profile_generation, resource_serial});
     collect_completed_frames();
     return true;
 }
 
-void RenderSystem::replay_command_batches(std::span<const RHICommandListRef> batches, std::span<const RHICommandContextRef> contexts) {
+void RenderSystem::replay_command_batches(std::span<const RHICommandListRef> batches, std::span<const RHICommandContextRef> contexts,
+    bool begin_frame, bool end_frame) {
+    ProfileCaptureScope capture("RenderSystem_ReplayBatches");
     for (const auto& context : contexts) context->begin_command();
-    contexts.front()->gpu_timestamp_begin_frame();
+    if (begin_frame) contexts.front()->gpu_timestamp_begin_frame();
     {
         PROFILE_SCOPE("RenderSystem_RecordBatches");
         auto record = [&](size_t index) {
@@ -908,16 +1108,11 @@ void RenderSystem::replay_command_batches(std::span<const RHICommandListRef> bat
         record(0);
         for (auto& recording : recordings) recording.wait();
     }
-    contexts.back()->gpu_timestamp_end_frame();
+    if (end_frame) contexts.back()->gpu_timestamp_end_frame();
     for (const auto& context : contexts) context->end_command();
 }
 
-bool RenderSystem::submit_async_frame(RDGBuilder& graph, uint32_t frame_slot) {
-    std::vector<RDGQueueCommands> steps;
-    {
-        PROFILE_SCOPE("RenderSystem_SceneRender");
-        if (!graph.record_async_pipeline(frame_slot, steps)) return false;
-    }
+bool RenderSystem::submit_async_frame(std::span<const RDGQueueCommands> steps, uint32_t frame_slot) {
     auto& frame = per_frame_common_resources_[frame_slot];
     std::vector<RHIAsyncComputeSubmission> submissions;
     std::vector<RHICommandListRef> batches;
@@ -953,19 +1148,25 @@ bool RenderSystem::submit_async_frame(RDGBuilder& graph, uint32_t frame_slot) {
 }
 
 void RenderSystem::collect_completed_frames() {
+    ProfileCaptureScope capture("RenderSystem_CollectCompletedFrames");
     while (!pending_gpu_frames_.empty() && pending_gpu_frames_.front().fence->is_complete()) {
         auto pending = std::move(pending_gpu_frames_.front());
         pending_gpu_frames_.pop_front();
+        completed_resource_serial_ = pending.resource_serial;
         if (gpu_profiler_) {
             std::scoped_lock lock(Window::imgui_mutex());
             gpu_profiler_->collect_results();
-            pending.stats.gpu_ms = gpu_profiler_->get_total_frame_time_ms();
+            pending.stats.gpu_timing_valid = gpu_profiler_->get_result_frame_id() == pending.stats.frame_id;
+            if (pending.stats.gpu_timing_valid) pending.stats.gpu_ms = gpu_profiler_->get_total_frame_time_ms();
         }
         pending.stats.completed_ticks = CpuProfiler::get_timestamp();
         std::scoped_lock lock(frame_stats_mutex_);
         frame_stats_ = pending.stats;
         if (pending.profile_generation && pending.profile_generation == ProfileSession::instance().generation())
             profile_frame_stats_.push_back(frame_stats_);
+        if (frame_stats_.frame_id >= measurement_first_frame_ &&
+            frame_stats_.frame_id - measurement_first_frame_ < measurement_frame_count_)
+            measured_frames_.push_back(frame_stats_);
     }
 }
 
@@ -985,6 +1186,31 @@ std::vector<RenderSystem::FrameStats> RenderSystem::take_profile_frame_stats() {
 RenderSystem::FrameStats RenderSystem::get_frame_stats() const {
     std::scoped_lock lock(frame_stats_mutex_);
     return frame_stats_;
+}
+
+void RenderSystem::begin_frame_measurement(uint64_t first_frame, uint32_t count) {
+    std::scoped_lock lock(frame_stats_mutex_);
+    measured_frames_.clear();
+    measured_frames_.reserve(count);
+    measurement_first_frame_ = first_frame;
+    measurement_frame_count_ = count;
+}
+
+std::vector<RenderSystem::FrameStats> RenderSystem::end_frame_measurement() {
+    std::scoped_lock lock(frame_stats_mutex_);
+    measurement_frame_count_ = 0;
+    std::vector<FrameStats> result;
+    result.swap(measured_frames_);
+    return result;
+}
+
+bool RenderSystem::register_comparison_toggle(std::string name, bool& setting) {
+    return !name.empty() && comparison_toggles_.try_emplace(std::move(name), &setting).second;
+}
+
+bool* RenderSystem::find_comparison_toggle(std::string_view name) const {
+    const auto toggle = comparison_toggles_.find(name);
+    return toggle == comparison_toggles_.end() ? nullptr : toggle->second;
 }
 
 bool RenderSystem::capture_frame(std::vector<uint8_t>& rgba, Extent2D& extent) {
@@ -1035,13 +1261,28 @@ void RenderSystem::cleanup_for_test() {
     clear_custom_rdg_build_func();
     last_rendered_texture_.reset();
     bloom_settings_ = {};
-    enable_gpu_driven_ = false;
-    enable_gpu_driven_gbuffer_ = false;
-    enable_gpu_hi_z_ = false;
-    enable_gpu_clusters_ = false;
+    directional_shadows_ = false;
+    cluster_directional_shadows_ = false;
+    virtual_directional_shadows_ = false;
+    if (directional_shadow_fallback_cache_) directional_shadow_fallback_cache_->clear();
+    precomputed_visibility_.reset();
+    last_pvs_rejected_ = 0;
+    area_shadows_enabled_ = false;
+    if (area_shadow_cache_) *area_shadow_cache_ = {};
+    set_transmission_reflection_probes({}, false);
+    if (reflection_probe_cache_) *reflection_probe_cache_ = {};
+    environment_lighting_enabled_ = false;
+    display_exposure_ev_.reset();
+    supersampling_ = false;
+    temporal_aa_enabled_ = false;
+    temporal_aa_sharpening_ = 0.25f;
+    temporal_history_ = {};
+    if (temporal_aa_pass_) temporal_aa_pass_->reset_history();
+    diffuse_bounce_strength_ = 0.0f;
+    ambient_occlusion_strength_ = 0.0f;
+    ambient_occlusion_mode_ = render::AmbientOcclusionMode::Graphics;
     cluster_raster_options_ = {};
     if (gpu_cluster_pass_) gpu_cluster_pass_->clear_geometry();
-    gpu_driven_debug_colors_ = true;
 	// WARN(LogRenderSystem, "cleanup_for_test() called, backend_={}", (void*)backend_.get());
 	
 	// Clear custom UI callbacks
@@ -1071,6 +1312,10 @@ void RenderSystem::cleanup_for_test() {
 void RenderSystem::destroy() {
 	WARN(LogRenderSystem, "RenderSystem::destroy() called! backend_={}", (void*)backend_.get());
 	wait_for_gpu();
+    rdg_resource_pool_.clear();
+    temporal_aa_pass_.reset();
+    temporal_jitter_.clear();
+    temporal_history_ = {};
 	
 	// Destroy GPU profiler before backend
 	if (gpu_profiler_) {
@@ -1100,11 +1345,17 @@ void RenderSystem::destroy() {
 	
 	// Clear passes
     bloom_pass_.reset();
-    gpu_driven_pass_.reset();
     gpu_cluster_pass_.reset();
 	editor_ui_pass_.reset();
 	skybox_pass_.reset();
 	depth_prepass_.reset();
+    reflection_probe_cache_.reset();
+    area_shadow_cache_.reset();
+    directional_shadow_fallback_cache_.reset();
+    shadow_rasterizer_.reset();
+    environment_lighting_ = {};
+    transmission_pass_.reset();
+    hdr_display_pass_.reset();
 
 	// Clear per-frame resources
 	for (auto &resource : per_frame_common_resources_) {

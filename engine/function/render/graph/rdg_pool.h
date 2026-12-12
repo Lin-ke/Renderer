@@ -1,13 +1,19 @@
 #pragma once
 
+#include "engine/configs.h"
 #include "engine/function/render/rhi/rhi_structs.h"
-#include "engine/core/hash/murmur_hash.h"
 
+#include <array>
 #include <cstdint>
-#include <functional>
-#include <list>
-#include <memory>
+#include <optional>
 #include <unordered_map>
+#include <vector>
+
+template <typename Resource>
+struct RDGIdleResource {
+    Resource resource;
+    uint64_t released_frame;
+};
 
 class RDGBufferPool {
 public:
@@ -15,6 +21,15 @@ public:
         RHIBufferRef buffer;
         RHIResourceState state;
     };
+
+    PooledBuffer allocate(const RHIBufferInfo& info);
+    void release(const PooledBuffer& pooled_buffer);
+    uint32_t pooled_size() const { return pooled_size_; }
+    uint32_t allocated_size() const { return allocated_size_; }
+    void clear();
+
+private:
+    friend class RDGResourcePool;
 
     struct Key {
         Key(const RHIBufferInfo& info) : memory_usage(info.memory_usage), type(info.type),
@@ -25,31 +40,13 @@ public:
         BufferCreationFlags creation_flag;
         uint32_t stride;
 
-        friend bool operator==(const Key& a, const Key& b) {
-            return a.memory_usage == b.memory_usage && a.type == b.type && a.creation_flag == b.creation_flag &&
-                a.stride == b.stride;
-        }
-
-        struct Hash {
-            size_t operator()(const Key& a) const { return MurmurHash64A(&a, sizeof(Key), 0); }
-        };
+        bool operator==(const Key&) const = default;
+        struct Hash { size_t operator()(const Key& key) const; };
     };
 
-    PooledBuffer allocate(const RHIBufferInfo& info);
-    void release(const PooledBuffer& pooled_buffer);
-
-    inline uint32_t pooled_size() { return pooled_size_; }
-    inline uint32_t allocated_size() { return allocated_size_; }
-    void clear();
-
-    static std::shared_ptr<RDGBufferPool> get() {
-        static std::shared_ptr<RDGBufferPool> pool;
-        if (pool == nullptr) pool = std::make_shared<RDGBufferPool>();
-        return pool;
-    }
-
-private:
-    std::unordered_map<Key, std::list<PooledBuffer>, Key::Hash> pooled_buffers_;
+    std::unordered_map<Key, std::vector<RDGIdleResource<PooledBuffer>>, Key::Hash> pooled_buffers_;
+    uint64_t frame_id_ = 0;
+    std::optional<uint64_t> completed_frame_id_ = 0;
     uint32_t pooled_size_ = 0;
     uint32_t allocated_size_ = 0;
 };
@@ -61,33 +58,26 @@ public:
         RHIResourceState state;
     };
 
-    struct Key {
-        Key(const RHITextureInfo& info) : info(info) {}
-
-        RHITextureInfo info;
-
-        friend bool operator==(const Key& a, const Key& b) { return a.info == b.info; }
-
-        struct Hash {
-            size_t operator()(const Key& a) const { return MurmurHash64A(&a, sizeof(Key), 0); }
-        };
-    };
-
     PooledTexture allocate(const RHITextureInfo& info);
-    void release(const PooledTexture& pooled_texture);
-
-    inline uint32_t pooled_size() { return pooled_size_; }
-    inline uint32_t allocated_size() { return allocated_size_; }
+    void release(const PooledTexture& pooled_texture, const RHITextureInfo& requested_info);
+    uint32_t pooled_size() const { return pooled_size_; }
+    uint32_t allocated_size() const { return allocated_size_; }
     void clear();
 
-    static std::shared_ptr<RDGTexturePool> get() {
-        static std::shared_ptr<RDGTexturePool> pool;
-        if (pool == nullptr) pool = std::make_shared<RDGTexturePool>();
-        return pool;
-    }
-
 private:
-    std::unordered_map<Key, std::list<PooledTexture>, Key::Hash> pooled_textures_;
+    friend class RDGResourcePool;
+
+    struct Key {
+        Key(const RHITextureInfo& info) : info(info) {}
+        RHITextureInfo info;
+
+        bool operator==(const Key&) const = default;
+        struct Hash { size_t operator()(const Key& key) const; };
+    };
+
+    std::unordered_map<Key, std::vector<RDGIdleResource<PooledTexture>>, Key::Hash> pooled_textures_;
+    uint64_t frame_id_ = 0;
+    std::optional<uint64_t> completed_frame_id_ = 0;
     uint32_t pooled_size_ = 0;
     uint32_t allocated_size_ = 0;
 };
@@ -98,36 +88,30 @@ public:
         RHITextureViewRef texture_view;
     };
 
-    struct Key {
-        Key(const RHITextureViewInfo& info) : info(info) {}
-
-        RHITextureViewInfo info;
-
-        friend bool operator==(const Key& a, const Key& b) { return a.info == b.info; }
-
-        struct Hash {
-            size_t operator()(const Key& a) const { return MurmurHash64A(&a.info, sizeof(RHITextureViewInfo), 0); }
-        };
-    };
-
     PooledTextureView allocate(const RHITextureViewInfo& info);
     void release(const PooledTextureView& pooled_texture_view);
-
-    inline uint32_t pooled_size() { return pooled_size_; }
-    inline uint32_t allocated_size() { return allocated_size_; }
-    void clear() {
-        pooled_texture_views_.clear();
-        pooled_size_ = 0;
-    }
-
-    static std::shared_ptr<RDGTextureViewPool> get() {
-        static std::shared_ptr<RDGTextureViewPool> pool;
-        if (pool == nullptr) pool = std::make_shared<RDGTextureViewPool>();
-        return pool;
-    }
+    uint32_t pooled_size() const { return pooled_size_; }
+    uint32_t allocated_size() const { return allocated_size_; }
+    void clear();
 
 private:
-    std::unordered_map<Key, std::list<PooledTextureView>, Key::Hash> pooled_texture_views_;
+    friend class RDGResourcePool;
+
+    struct Key {
+        Key(const RHITextureViewInfo& info) : texture(reinterpret_cast<uintptr_t>(info.texture.get())),
+            format(info.format), view_type(info.view_type), subresource(info.subresource) {}
+
+        uintptr_t texture;
+        RHIFormat format;
+        TextureViewType view_type;
+        TextureSubresourceRange subresource;
+
+        bool operator==(const Key&) const = default;
+        struct Hash { size_t operator()(const Key& key) const; };
+    };
+
+    std::unordered_map<Key, std::vector<RDGIdleResource<PooledTextureView>>, Key::Hash> pooled_texture_views_;
+    uint64_t frame_id_ = 0;
     uint32_t pooled_size_ = 0;
     uint32_t allocated_size_ = 0;
 };
@@ -138,43 +122,45 @@ public:
         RHIDescriptorSetRef descriptor;
     };
 
+    PooledDescriptor allocate(const RHIRootSignatureRef& root_signature, uint32_t set);
+    void release(const PooledDescriptor& pooled_descriptor, const RHIRootSignatureRef& root_signature, uint32_t set);
+    uint32_t pooled_size() const { return pooled_size_; }
+    uint32_t allocated_size() const { return allocated_size_; }
+    void clear();
+
+private:
+    friend class RDGResourcePool;
+
     struct Key {
         Key(const RHIRootSignatureInfo& info, uint32_t set) : entries(info.get_entries()), set(set) {}
 
         std::vector<ShaderResourceEntry> entries;
         uint32_t set;
 
-        friend bool operator==(const Key& a, const Key& b) { return a.entries == b.entries && a.set == b.set; }
-
-        struct HashEntries {
-            size_t operator()(std::vector<ShaderResourceEntry> entries) const {
-                return MurmurHash64A(entries.data(), entries.size() * sizeof(ShaderResourceEntry), 0);
-            }
-        };
-
-        struct Hash {
-            size_t operator()(const Key& a) const { return std::hash<uint32_t>()(a.set) ^ (HashEntries()(a.entries) << 1); }
-        };
+        bool operator==(const Key&) const = default;
+        struct Hash { size_t operator()(const Key& key) const; };
     };
 
-    PooledDescriptor allocate(const RHIRootSignatureRef& root_signature, uint32_t set);
-    void release(const PooledDescriptor& pooled_descriptor, const RHIRootSignatureRef& root_signature, uint32_t set);
-
-    inline uint32_t pooled_size() { return pooled_size_; }
-    inline uint32_t allocated_size() { return allocated_size_; }
-    void clear() {
-        pooled_descriptors_.clear();
-        pooled_size_ = 0;
-    }
-
-    static std::shared_ptr<RDGDescriptorSetPool> get(uint32_t index) {
-        static std::shared_ptr<RDGDescriptorSetPool> pool[3];
-        if (pool[index] == nullptr) pool[index] = std::make_shared<RDGDescriptorSetPool>();
-        return pool[index];
-    }
-
-private:
-    std::unordered_map<Key, std::list<PooledDescriptor>, Key::Hash> pooled_descriptors_;
+    std::unordered_map<Key, std::vector<RDGIdleResource<PooledDescriptor>>, Key::Hash> pooled_descriptors_;
+    uint64_t frame_id_ = 0;
     uint32_t pooled_size_ = 0;
     uint32_t allocated_size_ = 0;
+};
+
+class RDGResourcePool {
+public:
+    explicit RDGResourcePool(uint64_t idle_frames = 120) : idle_frames_(idle_frames) {}
+
+    // The completion ID is inclusive and absent until a frame fence completes.
+    void begin_frame(uint64_t frame_id, std::optional<uint64_t> completed_frame_id);
+    void discard_texture_views(const RHITexture* texture);
+    void clear();
+
+    RDGBufferPool buffers;
+    RDGTexturePool textures;
+    RDGTextureViewPool texture_views;
+    std::array<RDGDescriptorSetPool, FRAMES_IN_FLIGHT> descriptor_sets;
+
+private:
+    uint64_t idle_frames_;
 };

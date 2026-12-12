@@ -35,6 +35,104 @@ TEST_CASE("RDG buffer pool preserves the stride of reused vertex streams", "[rdg
     test_utils::TestContext::reset();
 }
 
+TEST_CASE("Device RDG pool waits for completion before lending CPU-visible buffers", "[rdg][rdg_compile][dx12]") {
+    test_utils::TestContext::reset();
+    {
+        RDGResourcePool pool;
+        const RHIBufferInfo info{.size = 256, .memory_usage = MEMORY_USAGE_CPU_TO_GPU, .type = RESOURCE_TYPE_BUFFER};
+        pool.begin_frame(1, std::nullopt);
+        const auto in_flight = pool.buffers.allocate(info);
+        REQUIRE(in_flight.buffer);
+        pool.buffers.release(in_flight);
+
+        pool.begin_frame(2, std::nullopt);
+        const auto next = pool.buffers.allocate(info);
+        REQUIRE(next.buffer);
+        CHECK(next.buffer != in_flight.buffer);
+
+        pool.begin_frame(3, 1);
+        CHECK(pool.buffers.allocate(info).buffer == in_flight.buffer);
+        pool.clear();
+    }
+    test_utils::TestContext::reset();
+}
+
+TEST_CASE("Device RDG pool reuses submitted textures and expires idle allocations", "[rdg][rdg_compile][dx12]") {
+    test_utils::TestContext::reset();
+    {
+        auto backend = EngineContext::rhi();
+        const auto queue = backend->get_queue({QUEUE_TYPE_GRAPHICS, 0});
+        const auto command_pool = backend->create_command_pool({queue});
+        const auto fence = backend->create_fence(false);
+        REQUIRE(command_pool);
+        REQUIRE(fence);
+        RDGResourcePool pool(2);
+        pool.begin_frame(1, std::nullopt);
+
+        const auto build = [](RDGBuilder& graph, RHITextureRef& allocation) {
+            const auto output = texture(graph, "Temporary");
+            graph.create_render_pass("Clear")
+                .color(0, output, ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, {0, 1, 0, 1})
+                .never_cull()
+                .execute([&allocation, output](RDGPassContext context) {
+                    allocation = context.execution->resolve(output);
+                }).finish();
+            REQUIRE(graph.compile());
+        };
+        const auto prepare = [](RDGExecution& execution) {
+            const auto recorded = std::make_shared<RHICommandList>(CommandListInfo{});
+            REQUIRE(execution.prepare_pipeline([&](uint32_t) { return recorded; }));
+            return recorded;
+        };
+        const auto submit = [&](const RHICommandListRef& recorded, RDGExecution& execution) {
+            const auto context = backend->create_command_context(command_pool);
+            REQUIRE(context);
+            context->set_explicit_barriers(true);
+            context->begin_command();
+            recorded->replay(context);
+            context->end_command();
+            REQUIRE(queue->submit(std::array{context}, fence));
+            execution.recycle_submitted();
+        };
+
+        RHITextureRef first_texture;
+        RDGBuilder first_graph;
+        build(first_graph, first_texture);
+        RDGExecution first(first_graph, 0, &pool);
+        const auto first_recorded = prepare(first);
+
+        RHITextureRef unsubmitted_texture;
+        RDGBuilder unsubmitted_graph;
+        build(unsubmitted_graph, unsubmitted_texture);
+        {
+            RDGExecution unsubmitted(unsubmitted_graph, 0, &pool);
+            prepare(unsubmitted);
+            REQUIRE(first_texture);
+            REQUIRE(unsubmitted_texture);
+            CHECK(first_texture != unsubmitted_texture);
+            CHECK(pool.textures.pooled_size() == 0);
+        }
+        submit(first_recorded, first);
+
+        RHITextureRef reused_texture;
+        RDGBuilder reuse_graph;
+        build(reuse_graph, reused_texture);
+        RDGExecution reuse(reuse_graph, 0, &pool);
+        submit(prepare(reuse), reuse);
+        CHECK(reused_texture == first_texture);
+        CHECK(pool.textures.pooled_size() == 1);
+
+        fence->wait();
+        pool.begin_frame(3, std::nullopt);
+        CHECK(pool.textures.pooled_size() == 1);
+        pool.begin_frame(4, 1);
+        CHECK(pool.textures.pooled_size() == 0);
+        CHECK(pool.texture_views.pooled_size() == 0);
+        pool.clear();
+    }
+    test_utils::TestContext::reset();
+}
+
 TEST_CASE("Compiled RDG binds an external texture before recording", "[rdg][rdg_compile]") {
     test_utils::TestContext::reset();
     {
@@ -56,12 +154,57 @@ TEST_CASE("Compiled RDG binds an external texture before recording", "[rdg][rdg_
             .finish();
         REQUIRE(graph.compile());
         auto command = commands();
-        REQUIRE(graph.bind_external_texture(external, target));
+        RDGExecution execution(graph, 1);
+        REQUIRE(execution.bind_external_texture(external, target));
         command->begin_command();
-        REQUIRE(graph.execute_compiled(command, 1));
+        REQUIRE(execution.prepare_pipeline([&](uint32_t) { return command; }, false));
         command->end_command();
         command->execute();
         REQUIRE(recorded_slot == 1);
+
+        std::vector<uint8_t> pixels(13 * 7 * 4);
+        auto readback = backend->create_command_context(nullptr);
+        REQUIRE(readback->read_texture(target, pixels.data(), static_cast<uint32_t>(pixels.size())));
+        CHECK(pixels[0] == 0);
+        CHECK(pixels[1] == 255);
+        CHECK(pixels[2] == 0);
+    }
+    test_utils::TestContext::reset();
+}
+
+TEST_CASE("RDG reuses the stored result of a render pass with an imported output", "[rdg][rdg_compile][dx12]") {
+    test_utils::TestContext::reset();
+    {
+        auto backend = EngineContext::rhi();
+        const auto target = backend->create_texture({
+            .format = FORMAT_R8G8B8A8_UNORM,
+            .extent = {13, 7, 1},
+            .type = RESOURCE_TYPE_TEXTURE | RESOURCE_TYPE_RENDER_TARGET
+        });
+        REQUIRE(target);
+
+        for (bool reuse : {false, true}) {
+            RDGBuilder graph;
+            const auto external = graph.create_texture("Cached Output").import(
+                target->get_info(), RESOURCE_STATE_COMMON).finish();
+            const Color4 clear = reuse ? Color4{1, 0, 0, 1} : Color4{0, 1, 0, 1};
+            bool recorded = false;
+            const auto pass = graph.create_render_pass("Produce Cached Output")
+                .color(0, external, ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, clear)
+                .execute([&](RDGPassContext) { recorded = true; })
+                .finish();
+            REQUIRE(graph.set_texture_final_state(external, RESOURCE_STATE_COMMON));
+            REQUIRE(graph.compile());
+            RDGExecution execution(graph, 0);
+            REQUIRE(execution.bind_external_texture(external, target));
+            if (reuse) REQUIRE(execution.reuse_imported_outputs(pass));
+            auto command = commands();
+            command->begin_command();
+            REQUIRE(execution.prepare_pipeline([&](uint32_t) { return command; }, false));
+            command->end_command();
+            command->execute();
+            CHECK(recorded == !reuse);
+        }
 
         std::vector<uint8_t> pixels(13 * 7 * 4);
         auto readback = backend->create_command_context(nullptr);
@@ -126,7 +269,7 @@ TEST_CASE("RDG frame preparation rejects undeclared GPU access", "[rdg][rdg_comp
     auto* renderer = EngineContext::render_system();
     auto packet = renderer->make_render_packet(nullptr, nullptr, 0);
     packet.camera = RenderCamera{};
-    packet.depth_prepass = packet.pbr = packet.npr = packet.gpu_driven = packet.bloom.enabled = false;
+    packet.depth_prepass = packet.pbr = packet.npr = packet.bloom.enabled = false;
     packet.ui.reset();
     renderer->set_custom_rdg_build_func([buffer](RDGBuilder& graph, const RenderPacket&) {
         graph.create_render_pass("UndeclaredVertexInput")
@@ -218,10 +361,11 @@ TEST_CASE("RDG prepares sampled views for a texture bound on Device", "[rdg][rdg
     }).finish();
 
     REQUIRE(graph.compile());
-    REQUIRE(graph.bind_external_texture(input, source));
+    RDGExecution execution(graph, 0);
+    REQUIRE(execution.bind_external_texture(input, source));
     auto command = commands(false);
     REQUIRE(command);
-    REQUIRE(graph.prepare_pipeline(0, [&](uint32_t) { return command; }));
+    REQUIRE(execution.prepare_pipeline([&](uint32_t) { return command; }));
 
     REQUIRE(full_view);
     REQUIRE(last_mip_view);

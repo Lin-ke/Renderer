@@ -34,6 +34,9 @@ struct DrawBatch {
     BoundingBox bounds;
     std::shared_ptr<const DrawMaterial> material_snapshot;
     std::shared_ptr<const MeshClusterGeometry> cluster_geometry;
+    uint64_t pvs_geometry_hash = 0;
+    bool pvs_visible = true;
+    bool pvs_occluder = false;
 };
 
 /**

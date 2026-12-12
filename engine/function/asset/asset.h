@@ -19,6 +19,7 @@ enum class AssetType : uint8_t {
     Animation,
     Scene,
     Prefab,
+    PrecomputedVisibility,
     MaxEnum
 };
 

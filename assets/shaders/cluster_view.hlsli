@@ -6,6 +6,9 @@ cbuffer View : register(b0) {
     uint software_edge_limit;
     uint use_history;
     float lod_pixel_error;
-    uint raster_flags;
     uint use_vrs_history;
+    uint shadow_instance_count;
+    uint4 shadow_opaque_bin_starts;
+    uint4 shadow_masked_bin_starts;
+    uint camera_candidate_count;
 };

@@ -1,0 +1,63 @@
+#version 450
+
+layout(local_size_x = 32) in;
+
+struct Bounds { vec4 center; vec4 extent; };
+struct Polygon { vec4 vertices[4]; vec4 plane; };
+
+layout(std430, binding = 0) readonly buffer Cells { Bounds cells[]; };
+layout(std430, binding = 1) readonly buffer Targets { Bounds targets[]; };
+layout(std430, binding = 2) readonly buffer Occluders { Polygon polygons[]; };
+layout(std430, binding = 3) writeonly buffer Results { uint hidden[]; };
+layout(push_constant) uniform Dispatch { uint target_count, polygon_count, row_words, first_cell; };
+
+shared uint hidden_word;
+
+bool raster_covers(Polygon polygon, Bounds cell, Bounds target) {
+    vec3 normal = polygon.plane.xyz;
+    float eye_distance = dot(normal, cell.center.xyz) + polygon.plane.w;
+    float side = eye_distance < 0.0 ? -1.0 : 1.0;
+    float face_side = polygon.vertices[0].w;
+    if (face_side != 0.0 && face_side != side) return false;
+    // The complete cell must be in front and the complete target behind the occluder plane.
+    if (abs(eye_distance) <= 0.25 + dot(abs(normal), cell.extent.xyz)) return false;
+    float object_distance = dot(normal, target.center.xyz) + polygon.plane.w;
+    if (side * object_distance + dot(abs(normal), target.extent.xyz) >= -0.002) return false;
+
+    // Software raster edge equations from each cell corner. The support point of the
+    // target box must lie inside every edge. The edge determinant is bilinear in eye
+    // and target, so extrema over both boxes occur at their vertices.
+    int vertex_count = int(polygon.vertices[1].w);
+    for (int vertex = 0; vertex < vertex_count; ++vertex) {
+        vec3 a = polygon.vertices[vertex].xyz;
+        vec3 b = polygon.vertices[(vertex + 1) % vertex_count].xyz;
+        for (uint corner = 0; corner < 8; ++corner) {
+            vec3 sign_xyz = vec3((corner & 1u) != 0u ? 1.0 : -1.0,
+                (corner & 2u) != 0u ? 1.0 : -1.0, (corner & 4u) != 0u ? 1.0 : -1.0);
+            vec3 eye = cell.center.xyz + cell.extent.xyz * sign_xyz;
+            vec3 edge_plane = cross(b - a, (eye - a) * -side);
+            float inside = dot(edge_plane, target.center.xyz - eye) - dot(abs(edge_plane), target.extent.xyz);
+            // Shrink the coverage by a world-space margin to handle FP and raster edge rounding.
+            if (inside <= 0.005 * dot(abs(edge_plane), vec3(1.0))) return false;
+        }
+    }
+    return true;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint target = gl_GlobalInvocationID.x;
+    uint cell = first_cell + gl_WorkGroupID.y;
+    if (lane == 0) hidden_word = 0;
+    barrier();
+    if (target < target_count && targets[target].center.w == 1.0) {
+        for (uint i = 0; i < polygon_count; ++i) {
+            if (raster_covers(polygons[i], cells[cell], targets[target])) {
+                atomicOr(hidden_word, 1u << lane);
+                break;
+            }
+        }
+    }
+    barrier();
+    if (lane == 0) hidden[cell * row_words + gl_WorkGroupID.x] = hidden_word;
+}

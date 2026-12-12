@@ -1,8 +1,12 @@
 #include "engine/function/framework/world.h"
 #include "engine/function/framework/entity.h"
+#include "engine/function/framework/component/physics_components.h"
 #include "engine/function/framework/component/transform_component.h"
+#include "engine/function/framework/component/velocity_component.h"
 #include "engine/function/asset/asset_manager.h"
+#include "engine/function/physics/physics_system.h"
 #include "engine/main/engine_context.h"
+#include <utility>
 
 DEFINE_LOG_TAG(LogWorld, "World");
 
@@ -16,12 +20,16 @@ World::~World() {
 
 void World::init() {
     if (initialized_) return;
+    ColliderComponent::register_class();
+    RigidBodyComponent::register_class();
+    VelocityComponent::register_class();
     initialized_ = true;
     // INFO(LogWorld, "World initialized");
 }
 
 void World::destroy() {
     if (!initialized_) return;
+    physics_.reset();
     active_scene_.reset();
     initialized_ = false;
     // INFO(LogWorld, "World destroyed");
@@ -38,6 +46,7 @@ void World::set_active_scene(std::shared_ptr<Scene> scene, const std::string& vi
     if (active_scene_ == scene) {
         return;
     }
+    if (physics_) physics_->clear();
     active_scene_ = scene;
     if (scene) {
         active_scene_virtual_path_ = virtual_path;
@@ -91,9 +100,27 @@ bool World::save_active_scene() {
     return true;
 }
 
+bool World::add_system(SceneSystem system) {
+    if (!system || ticking_) return false;
+    systems_.push_back(std::move(system));
+    return true;
+}
+
+void World::enable_physics() {
+    if (!physics_) physics_ = std::make_unique<PhysicsSystem>();
+}
+
 void World::tick(float delta_time) {
-    if (!active_scene_) return;
-    active_scene_->tick(delta_time);
+    if (paused_ || !active_scene_ || ticking_) return;
+
+    auto scene = active_scene_;
+    ticking_ = true;
+    for (const auto& system : systems_) {
+        system(*scene, delta_time);
+    }
+    if (physics_ && scene == active_scene_) physics_->update(*scene, delta_time);
+    scene->tick(delta_time);
+    ticking_ = false;
 }
 
 static void collect_mesh_renderers_recursive(Entity* entity,

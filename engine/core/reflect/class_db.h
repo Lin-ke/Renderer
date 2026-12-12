@@ -7,6 +7,9 @@
 #include <sstream>
 #include <any>
 #include <typeindex> 
+#include <memory>
+#include <type_traits>
+#include "engine/core/reflect/reflect_tags.h"
 
 #include "engine/core/log/Log.h"
 #include "engine/core/math/math.h"
@@ -101,6 +104,31 @@ struct JsonSerializer {
 
 using ReflectScheme = JsonSerializer;
 class Component;
+struct ClassInfo;
+
+// A borrowed object, container or serialized leaf. Getter results returned by
+// value retain their storage while a path is being evaluated.
+struct ReflectRef {
+    enum class Kind { Null, Scalar, Object, Sequence, Unsupported };
+
+    Kind kind = Kind::Null;
+    const void* address = nullptr;
+    const ClassInfo* type = nullptr;
+    const Component* component = nullptr;
+    std::shared_ptr<const void> owner;
+    std::string type_name;
+    std::string json;
+    size_t (*length)(const void*) = nullptr;
+    ReflectRef (*element)(const ReflectRef&, size_t) = nullptr;
+
+    static ReflectRef scalar(std::string value, std::string name) {
+        ReflectRef ref;
+        ref.kind = Kind::Scalar;
+        ref.json = std::move(value);
+        ref.type_name = std::move(name);
+        return ref;
+    }
+};
 
 /**
  * @brief Metadata describing a property of a reflected class.
@@ -118,6 +146,9 @@ struct PropertyInfo {
     // Runtime accessors (Any-based)
     std::function<std::any(const Component*)> getter_any; 
     std::function<void(Component*, const std::any&)> setter_any;
+
+    reflect::PropertyMeta meta;
+    std::function<ReflectRef(const ReflectRef&)> runtime_getter;
     
     PropertyInfo() : type_index(typeid(void)) {}
 };
@@ -131,6 +162,7 @@ struct ClassInfo {
     std::vector<PropertyInfo> properties;
     std::unordered_map<std::string, size_t> property_map; 
     std::function<std::unique_ptr<Component>()> creator; ///< Factory function to create instances.
+    std::type_index native_type = typeid(void);
 };
 
 /**
@@ -165,6 +197,11 @@ public:
      * @brief Retrieves metadata for a specific class.
      */
     const ClassInfo* get_class_info(std::string_view class_name) const;
+
+    const ClassInfo* get_native_type(std::type_index type) const;
+
+    template <typename T>
+    const ClassInfo* register_type();
 
     /**
      * @brief Retrieves all properties for a class, including inherited ones.
@@ -229,6 +266,18 @@ public:
         prop.type_index = std::type_index(typeid(PropertyType));
         
         prop.default_value_str = ReflectScheme::serialize(default_value);
+        prop.meta.serializable = true;
+        prop.meta.read_only = false;
+        // Legacy aggregate serializers may traverse asset dependencies. Leave
+        // their evaluation to an explicit remote get instead of a bulk scan.
+        if constexpr (!std::is_trivially_copyable_v<PropertyType> && !std::is_same_v<PropertyType, std::string>) {
+            prop.meta.cost = reflect::Cost::Expensive;
+        }
+        prop.runtime_getter = [member_ptr, type_name = prop.type_name](const ReflectRef& ref) {
+            const auto* casted = dynamic_cast<const ClassType*>(ref.component);
+            if (!casted) return ReflectRef{};
+            return ReflectRef::scalar(ReflectScheme::serialize(casted->*member_ptr), type_name);
+        };
 
         // Getter String
         prop.getter = [member_ptr](const Component* obj) -> std::string {
@@ -271,6 +320,7 @@ public:
 
 private:
     std::unordered_map<std::string, ClassInfo> classes_;
+    std::unordered_map<std::type_index, const ClassInfo*> native_types_;
 
     // Recursive helper to collect properties from the hierarchy
     void collect_properties_recursive(std::string_view class_name, std::vector<const PropertyInfo*>& out) const;

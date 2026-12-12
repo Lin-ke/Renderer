@@ -3,8 +3,11 @@
 #include "engine/function/framework/scene.h"
 #include "engine/function/framework/component/camera_component.h"
 #include "engine/function/framework/component/mesh_renderer_component.h"
+#include <functional>
 #include <memory>
 #include <vector>
+
+class PhysicsSystem;
 
 /**
  * @brief World manages the active scene and provides global game state
@@ -16,6 +19,8 @@
  */
 class World {
 public:
+    using SceneSystem = std::function<void(Scene&, float)>;
+
     World();
     ~World();
 
@@ -48,11 +53,18 @@ public:
      */
     Scene* get_active_scene() const { return active_scene_.get(); }
 
+    // Systems run in registration order before the scene's component ticks.
+    // Returns false for an empty callback or registration during a tick.
+    bool add_system(SceneSystem system);
+    void enable_physics();
+
     /**
      * @brief Update all systems (called each frame)
      * @param delta_time Time since last frame in seconds
      */
     void tick(float delta_time);
+    bool is_paused() const { return paused_; }
+    void set_paused(bool pause) { paused_ = pause; }
 
     /**
      * @brief Get all mesh renderer components in the active scene
@@ -73,8 +85,12 @@ public:
 
 private:
     std::shared_ptr<Scene> active_scene_;
+    std::vector<SceneSystem> systems_;
+    std::unique_ptr<PhysicsSystem> physics_;
     std::string active_scene_virtual_path_; ///< Virtual path of the active scene
     static std::unique_ptr<World> instance_;
 
     bool initialized_ = false;
+    bool paused_ = false;
+    bool ticking_ = false;
 };

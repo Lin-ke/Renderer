@@ -1,9 +1,9 @@
 #include "pixel_comparison.h"
 #include "test_utils.h"
+#include "engine/core/utils/rgba_difference.h"
 #include "engine/function/render/render_resource/image_decode.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <ostream>
@@ -35,16 +35,7 @@ PixelComparison compare_pixels(RgbaImageView actual, RgbaImageView expected, uin
 
     PixelComparison comparison;
     std::vector<uint8_t> diff;
-    for (size_t index = 0; index < actual.pixels.size(); index += 4) {
-        uint8_t pixel_delta = 0;
-        for (size_t channel = 0; channel < 4; ++channel) {
-            const int delta = int(actual.pixels[index + channel]) - int(expected.pixels[index + channel]);
-            pixel_delta = std::max(pixel_delta, uint8_t(std::abs(delta)));
-        }
-        comparison.max_channel_delta = std::max(comparison.max_channel_delta, pixel_delta);
-        if (pixel_delta <= tolerance) continue;
-
-        ++comparison.different_pixels;
+    const auto difference = utils::compare_rgba8(actual.pixels, expected.pixels, tolerance, [&](size_t index) {
         if (!comparison.first_mismatch) {
             auto& first = comparison.first_mismatch.emplace();
             first.x = uint32_t((index / 4) % actual.width);
@@ -57,7 +48,9 @@ PixelComparison compare_pixels(RgbaImageView actual, RgbaImageView expected, uin
             diff[index] = 255;
             diff[index + 3] = 255;
         }
-    }
+    });
+    comparison.different_pixels = difference.different_pixels;
+    comparison.max_channel_delta = difference.max_channel_delta;
 
     if (!diff.empty()) {
         comparison.diagnostic = save_screenshot_png(diff_path.string(), actual.width, actual.height, diff)

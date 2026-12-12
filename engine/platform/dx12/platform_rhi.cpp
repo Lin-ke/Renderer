@@ -1,5 +1,6 @@
 #include "platform_rhi.h"
 #include "engine/core/utils/profiler.h"
+#include "engine/core/utils/profile_probe.h"
 #include "engine/platform/dx_shader_reflection.h"
 #include <imgui.h>
 #include <imgui_impl_dx12.h>
@@ -172,11 +173,14 @@ void DX12Backend::submit_and_wait(DX12CommandContext* context) {
     submit(context, true);
 }
 void DX12Backend::wait_for_fence(uint64_t value) {
-    if (internal_fence_ && value && internal_fence_->GetCompletedValue() < value &&
-        check_hr(internal_fence_->SetEventOnCompletion(value, internal_fence_event_), "Set completion event"))
-        WaitForSingleObject(internal_fence_event_, INFINITE);
+    if (internal_fence_ && value && internal_fence_->GetCompletedValue() < value) {
+        ProfileCaptureScope scope("DX12WaitForInternalFence");
+        if (check_hr(internal_fence_->SetEventOnCompletion(value, internal_fence_event_), "Set completion event"))
+            WaitForSingleObject(internal_fence_event_, INFINITE);
+    }
 }
 void DX12Backend::collect_submissions() {
+    ProfileCaptureScope capture("DX12CollectSubmissions");
     std::scoped_lock lock(submission_mutex_);
     const auto completed = internal_fence_->GetCompletedValue();
     while (!completions_.empty() && completions_.front().fence <= completed) {
@@ -232,6 +236,7 @@ void DX12Backend::submit(DX12CommandContext* context, bool wait) {
 }
 bool DX12Backend::submit(std::span<DX12CommandContext* const> requested, bool wait, RHIFenceRef fence, bool include_immediate,
     std::span<const RHIAsyncComputeSubmission> steps) {
+    ProfileCaptureScope capture("DX12Submit");
     std::scoped_lock lock(submission_mutex_);
     if (!command_queue_) return false;
     prepare_submission();
@@ -288,14 +293,18 @@ bool DX12Backend::submit(std::span<DX12CommandContext* const> requested, bool wa
             }
         }
     } else if (valid && !lists.empty()) {
+        ProfileCaptureScope scope("DX12ExecuteCommandLists");
         command_queue_->ExecuteCommandLists(UINT(lists.size()), lists.data());
     }
     if (valid) {
         for (auto* context : contexts) context->publish_barrier_states();
     }
     ++internal_fence_value_;
-    if (!check_hr(command_queue_->Signal(internal_fence_.Get(), internal_fence_value_), "Signal queue fence")) return false;
-    if (valid && fence) static_cast<DX12Fence*>(fence.get())->signal(command_queue_.Get());
+    {
+        ProfileCaptureScope scope("DX12SignalSubmission");
+        if (!check_hr(command_queue_->Signal(internal_fence_.Get(), internal_fence_value_), "Signal queue fence")) return false;
+        if (valid && fence) static_cast<DX12Fence*>(fence.get())->signal(command_queue_.Get());
+    }
     batch.fence = internal_fence_value_;
     for (auto* submitted : contexts) {
         submitted->set_submission_fence(internal_fence_value_);

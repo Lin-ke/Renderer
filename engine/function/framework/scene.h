@@ -8,6 +8,7 @@
 #include <vector>
 #include <cereal/archives/binary.hpp>
 #include <sstream>
+#include <tuple>
 
 // Forward declarations for components
 class CameraComponent;
@@ -102,10 +103,27 @@ public:
     template<typename TComponent>
     std::vector<TComponent*> get_components() const {
         std::vector<TComponent*> components;
-        for (const auto& entity : entities_) {
-            collect_components_recursive<TComponent>(entity.get(), components);
-        }
+        visit_entities([&components](const Entity& entity) {
+            if (auto* component = entity.get_component<TComponent>()) {
+                components.push_back(component);
+            }
+        });
         return components;
+    }
+
+    // Visits each root and descendant that has all requested components. Use const T for read-only access.
+    // Component values may be edited in the callback. Apply entity and component structure changes after the query.
+    template<typename... TComponents, typename Callback>
+    requires (sizeof...(TComponents) > 0)
+    void query(Callback&& callback) {
+        visit_entities([&callback](Entity& entity) {
+            const auto components = std::tuple{entity.get_component<TComponents>()...};
+            std::apply([&callback, &entity](auto*... matches) {
+                if ((matches && ...)) {
+                    callback(entity, *matches...);
+                }
+            }, components);
+        });
     }
 
     /**
@@ -177,16 +195,19 @@ private:
         }
     }
 
-    // Recursively collect components of a given type
-    template<typename TComponent>
-    static void collect_components_recursive(const Entity* entity,
-                                             std::vector<TComponent*>& out) {
-        if (!entity) return;
-        if (auto* comp = entity->get_component<TComponent>()) {
-            out.push_back(comp);
+    template<typename Visitor>
+    void visit_entities(Visitor&& visit) const {
+        for (const auto& entity : entities_) {
+            visit_entity_recursive(entity.get(), visit);
         }
-        for (auto& child : entity->get_children()) {
-            collect_components_recursive<TComponent>(child.get(), out);
+    }
+
+    template<typename Visitor>
+    static void visit_entity_recursive(Entity* entity, Visitor& visit) {
+        if (!entity) return;
+        visit(*entity);
+        for (const auto& child : entity->get_children()) {
+            visit_entity_recursive(child.get(), visit);
         }
     }
 };

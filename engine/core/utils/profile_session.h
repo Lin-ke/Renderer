@@ -2,6 +2,7 @@
 
 #include "engine/core/memory/memory.h"
 #include "profile_memory.h"
+#include "profile_pix.h"
 #include <cereal/types/string.hpp>
 #include <cereal/types/vector.hpp>
 #include <atomic>
@@ -70,7 +71,7 @@ public:
     void add_gpu_frame(std::string json);
     // Writes JSON and a same-stem offline HTML report; true only when both succeed.
     // A .html path selects the HTML filename and a sibling .json filename.
-    bool write(const std::filesystem::path& path) const;
+    bool write(const std::filesystem::path& path, const ProfilePixCapture* pix_capture = nullptr) const;
     void print() const;
 private:
     struct Event {

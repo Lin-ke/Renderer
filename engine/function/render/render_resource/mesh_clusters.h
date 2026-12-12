@@ -42,15 +42,15 @@ struct MeshClusterLodData : MeshClusterTable {
 };
 
 struct ClusterMaterialVertex {
-    Vec3 normal{0, 0, 0};
-    Vec2 uv{0, 0};
-    Vec4 tangent{0, 0, 0, 1};
+    uint32_t normal, tangent;
+    Vec2 uv;
 };
-static_assert(sizeof(ClusterMaterialVertex) == 36);
+static_assert(sizeof(ClusterMaterialVertex) == 16);
 
 struct MeshClusterGeometry : MeshClusterTable {
     std::vector<Vec3> positions;
-    std::vector<ClusterMaterialVertex> material_vertices;
+    // An empty prepared array means the material attributes require the regular GBuffer path.
+    std::optional<std::vector<ClusterMaterialVertex>> material_vertices;
     std::optional<MeshClusterLodData> cluster_lod;
 };
 

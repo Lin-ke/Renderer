@@ -12,7 +12,7 @@ xmake run sun_temple game/assets/sun_temple/source --benchmark --frames 150 --pr
 
 `--profile` 默认采集 330 帧，可用 `--frames` 覆盖；默认报告为 `build/test-results/sun-temple-profile.json`。`--benchmark` 同时启用采集，跳过前 30 个完成帧，输出完成帧吞吐率、Device 墙钟时间和 GPU 整帧时间的均值/P95。截图在第 3 帧读取。
 
-`--benchmark-lite` 仅统计完成帧的墙钟吞吐，默认不启用 Profile。先运行并排空 30 帧预热，再计时剩余帧，结束时等待 GPU 完成；加载、截图和退出不计入区间。可与 `--profile` 或 `--benchmark` 组合，比较报告采集对实际吞吐的影响。特别是资源很多的 RDG，每帧保存完整图和生成 JSON 可能产生明显开销，不能把开启采集后的 FPS 直接当成不采集时的性能。例：`xmake run sun_temple game/assets/sun_temple/source --benchmark-lite --frames 330 --gpu-driven --capture build/test-results/gpu-driven-lite.png`。
+`--benchmark-lite` 仅统计完成帧的墙钟吞吐，默认不启用 Profile。先运行并排空 30 帧预热，再计时剩余帧，结束时等待 GPU 完成；加载、截图和退出不计入区间。可与 `--profile` 或 `--benchmark` 组合，比较报告采集对实际吞吐的影响。特别是资源很多的 RDG，每帧保存完整图和生成 JSON 可能产生明显开销，不能把开启采集后的 FPS 直接当成不采集时的性能。例：`xmake run sun_temple game/assets/sun_temple/source --benchmark-lite --frames 330 --capture build/test-results/cluster-lite.png`。
 
 `ProfileSession::write()` 同时生成同名 `.json` 和 `.html`，两者均成功才返回 `true`。例如默认采集还会生成 `build/test-results/sun-temple-profile.html`。HTML 内嵌完整数据、样式和脚本，双击即可离线查看，不需要服务器、网络或 JSON 文件。`--profile-output <path>` 可指定 JSON 或 HTML 路径；使用 `.html`（大小写均可）时，JSON 保存为同名 `.json`。
 
@@ -25,20 +25,12 @@ CPU/GPU 时间线支持鼠标滚轮以指针位置为中心缩放、拖动或 Sh
 ### Cluster 光栅采集
 
 ```powershell
-xmake run sun_temple game/assets/sun_temple/source --clusters --benchmark --frames 150 --capture-visibility build/test-results/gpu-cluster/visibility.bin --profile-output build/test-results/gpu-cluster/profile.json
+xmake run sun_temple game/assets/sun_temple/source --benchmark --frames 150 --capture-visibility build/test-results/gpu-cluster/visibility.bin --profile-output build/test-results/gpu-cluster/profile.json
 ```
 
-稳态统计排除前 30 帧。报告记录 Main 分桶、Post 复查和列表生成、两阶段软硬光栅及 Pipeline Statistics。双面 Masked 硬光栅、逐像素材质 Resolve、常规 GBuffer 补画和延迟光照分别计时。对比这些 Pass 时固定视角、分辨率、LOD 误差和软光栅阈值。固定相机的 Post 光栅可能为空，可用相机移动场景验证补画和负载变化。
+稳态统计排除前 30 帧。报告记录 Main 按深度分桶、Post 复查和列表生成、两阶段软硬光栅及 Pipeline Statistics。双面 Masked 硬光栅、Software VRS、常规 GBuffer 补画和延迟光照分别计时。比较时固定分辨率、LOD 误差、软光栅阈值和相机轨迹。固定相机的 Post 光栅可能为空。`--camera-sweep` 让初始相机左右转动 15°，周期为 120 帧，可用来复测补画和移动视角下的负载。
 
-`--cluster-packed-attributes` 和 `--cluster-software-vrs` 默认关闭，可以分别启用或组合，用同一视角采集四组数据。紧凑属性将 Cluster 顶点材质属性从 36 字节降到 16 字节。法线和切线向量使用 10 位有符号归一化分量，UV 保留 FP32，Masked 光栅使用同一套 UV。RDG 中的 `ClusterPackedMaterialVertices` 表示当前帧已使用紧凑属性。
-
-`--cluster-hardware-triangle-bins` 给 Main 不透明硬光栅增加 `32 / 64 / 96 / 124` 三角形容量档，默认关闭。深度和覆盖率作为排序主键。GPU 为非空桶生成间接绘制命令，通过实例顶点流选择对应的 Cluster 范围。A/B 时对比 `ClusterHardwareRasterMain` 的 `vertex_invocations`，把 Main 的 Reset、Count、Reserve、Scatter 计入分桶成本。
-
-`--capture-raster-bins <path-prefix>` 启用三角形容量分桶，并导出 `<path-prefix>.cursors` 和 `<path-prefix>.draws`。默认采集第 3 帧，帧数不足时采集最后一帧。两个文件分别保存 Main 列表填充后的分桶游标和原始间接绘制参数，可按非空桶顺序对应 PIX 中同一个 `ExecuteIndirect` 的子绘制。文件使用小端 32 位整数。采集额外执行 GPU 拷贝，计时对照使用普通基准。
-
-`--cluster-cpu-frustum` 启用 CPU 实例视锥粗剔除。它把实例的剔除结果写入现有候选标志，保留候选索引和批次布局。GPU 分类跳过被标记候选的 LOD、视锥和 Hi-Z 工作，分类派发线程数依然按原始候选数计算。Profile 记录第 73 帧的剔除实例数和候选数。`--camera-sweep` 让样例相机以初始 yaw 为中心左右转动 15°，周期为 120 帧，便于重复比较动态视角。
-
-软件 VRS 面向静止相机和静态材质纹理。相机、Cluster 几何与实例、材质绑定或光栅选项变化后先逐像素求值，再生成分级图。分类只合并同一三角形内、各 GBuffer 通道相差不超过 2 个 8 位量化级的像素，支持横向两像素、纵向两像素和 2×2 合并。静止帧复用分类结果，代表像素在图形 shader 中求值并写入对应的 GBuffer 像素，深度和可见性保持逐像素。计时比较时把 `ClusterShadeVrsGBuffer` 和 `ClusterClassifyVrsRates` 相加，与 `ClusterResolveGBuffer` 比较。`--capture-visibility` 同时输出 `.rates` 文件，每个 2×2 像素块一个小端 `uint32`，低 8 位按左上、右上、左下、右下的顺序存放四个 2 位代表像素索引。
+默认的 Cluster 路径使用紧凑材质顶点和 Software VRS。材质顶点占 16 字节，法线和切线使用 10 位有符号归一化分量，UV 保留 FP32。相机、几何、实例变换或材质变化时逐像素求值。连续变化时暂停生成采样率图，稳定后恢复分类和复用。分类根据同一 Cluster 内像素的亮度、颜色、法线和材质差异，支持横向两像素、纵向两像素及 2×2 合并。深度和可见性始终逐像素。材质阶段计时包含 `ClusterShadeVrsGBuffer` 和 `ClusterClassifyVrsRates`。`--capture-visibility` 同时输出 `.rates` 文件，每个 2×2 像素块一个小端 `uint32`，低 8 位按左上、右上、左下、右下的顺序存放四个 2 位代表像素索引。
 
 Sun Temple 的 `StartupToFirstFrame` 从引擎初始化开始计到首帧 GPU 完成且 Present 返回，包含 `EngineInit`、`AssetIndex` 和 `LoadScene`。`FirstFrameReady` 从场景加载开始计到同一个首帧里程碑。首帧只等待一次，后续帧保持异步。`LoadScene` 是加载调用的墙钟时间，可能包含同步上传。其后显式 flush 剩余上传，再采集 `SceneLoaded`。比较端到端时间时直接使用 `StartupToFirstFrame`。
 
@@ -75,6 +67,14 @@ profile.write("build/test-results/load-profile.json");
 每个 GPU Pass 的 `pipeline_statistics` 保存 IA 顶点/图元、VS 调用、送入光栅化的图元、PS 调用、CS 调用计数。启用 `ProfileSession` 时逐帧采集，非采集状态不启用统计查询；逐帧 GPU 查询存在采集开销，性能比较应保持相同采集配置。查询/回读失败时 `available=false`，此时零值不代表没有工作；成功采集时，图形 Pass 的 CS 计数为 0 是有效值。GPU 帧的 `pipeline_statistics_status` 区分成功、未请求、无 Scope、查询堆创建失败、Backend 不可用、Readback 分配失败和映射失败；HTML 显示对应原因。旧版本普通 Profile 没有这些计数，需要重新采集，无法从已有时间戳推算。DX12 在 Device 侧延迟创建查询堆和带显存统计的 Readback Buffer，围住每个平铺的 RDG Pass 查询，在已有提交 fence 完成后回读，不额外插入 CPU 等待。
 
 这些计数来自 [D3D12 Pipeline Statistics](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_query_data_pipeline_statistics)，不是提交的 Draw 索引总数、显存流量或执行周期。PS 调用数不能直接当作精确 overdraw；判断 ALU、纹理或带宽瓶颈仍需硬件性能计数器。
+
+### PIX 硬件计数器
+
+Sun Temple 的 `--profile` 和 `--benchmark` 默认尝试采集 PIX 硬件计数器，`--no-profile-pix` 可关闭。默认查找已安装的本机架构 PIX。便携版可用 `--pix-tool <path-to-pixtool.exe>`、环境变量 `RENDERER_PIX_TOOL`，或通过 `xmake f --pix_tool=<path-to-pixtool.exe>` 为本工作区指定。工具目录需要包含同架构的 GPU Capturer 和显卡插件。PIX 硬件计数器采集需要 Windows Developer Mode。
+
+普通采集完成后，Sun Temple 以相同渲染选项启动独立的隐藏窗口进程。它采集从 0 编号的第 73 帧，短运行采最后一帧。移动视角使用同一条 `--camera-sweep` 路径。PIX 回放计数独立于基准计时，也不重现手动相机输入。临时抓帧和原始 CSV 在回放完成后清理。
+
+离线 HTML 的 **PIX hardware counters** 和 JSON 的 `pix_gpu_capture` 按 RDG Pass 名称及抓帧中的 Pass ID 提供结果。Adreno 当前采集 Wave Context Occupancy、Texture Pipes Busy、ALU 利用率、纹理停顿等。缺失值显示为 unavailable，实际零值保留。PIX 不可用、回放失败或显卡插件缺少这些计数器时，报告仍保存普通计时和 DX12 统计，并记录原因。
 
 ## CPU 内存
 

@@ -32,6 +32,11 @@ function load_report(html, rectangles = new Map(), errors = []) {
     });
 }
 
+function pipeline_counter_column(document) {
+    return Array.from(document.querySelectorAll('#gpu_table th'))
+        .findIndex(header => header.textContent === 'IA vertices');
+}
+
 assert(process.argv.length > 2, 'Supply generated HTML reports');
 for (const path of process.argv.slice(2)) {
     const errors = [];
@@ -48,6 +53,25 @@ for (const path of process.argv.slice(2)) {
         node(id).dispatchEvent(new Event(type));
     };
     const rows = id => document.querySelectorAll('#' + id + ' tbody tr');
+    assert.equal(node('pix')?.hidden ?? true, !capture.pix_gpu_capture);
+    assert.equal(node('pix_link')?.hidden ?? true, !capture.pix_gpu_capture);
+    if (capture.pix_gpu_capture?.status === 'available') {
+        const pix = capture.pix_gpu_capture;
+        assert(node('pix_status').textContent.includes('frame ' + pix.frame_id));
+        assert.equal(rows('pix_table').length, pix.passes.length);
+        for (const [index, row] of Array.from(rows('pix_table')).entries()) {
+            const pass = pix.passes[index];
+            assert.equal(row.cells[0].textContent, pass.name);
+            for (const [column, name] of pix.columns.entries()) {
+                const value = pass.counters[name];
+                assert.equal(row.cells[column + 2].textContent,
+                    value === null ? 'Unavailable' : value.toLocaleString('en-US', {maximumFractionDigits: 2}) + '%');
+            }
+        }
+    } else if (capture.pix_gpu_capture) {
+        assert(node('pix_status').textContent);
+        assert.equal(rows('pix_table').length, 0);
+    }
     const check_navigation = (prefix) => {
         const from = node(prefix === 'cpu' ? 'from' : prefix + '_from');
         const to = node(prefix === 'cpu' ? 'to' : prefix + '_to');
@@ -147,16 +171,18 @@ for (const path of process.argv.slice(2)) {
         change('gpu_frame', index);
         const passes = capture.gpu_frames[index].passes;
         assert.equal(rows('gpu_table').length, passes.length);
+        const counter_column = pipeline_counter_column(document);
+        if (passes.length) assert(counter_column >= 0);
         passes.forEach((pass, i) => {
             assert.equal(rows('gpu_table')[i].cells[0].textContent, pass.name);
             if (!pass.pipeline_statistics.available) {
-                assert.equal(rows('gpu_table')[i].cells[4].textContent, 'Unavailable');
+                assert.equal(rows('gpu_table')[i].cells[counter_column].textContent, 'Unavailable');
             } else {
                 const expected = [pass.pipeline_statistics.input_vertices,
                     pass.pipeline_statistics.vertex_invocations, pass.pipeline_statistics.pixel_invocations,
                     pass.pipeline_statistics.compute_invocations];
                 expected.forEach((value, column) => assert.equal(
-                    rows('gpu_table')[i].cells[column + 4].textContent, Number(value).toLocaleString('en-US')));
+                    rows('gpu_table')[i].cells[counter_column + column].textContent, Number(value).toLocaleString('en-US')));
             }
         });
         if (passes.some(pass => pass.pipeline_statistics.available))
@@ -200,10 +226,13 @@ for (const path of process.argv.slice(2)) {
                 for (const pass of frame.passes) pass.pipeline_statistics.available = false;
             }
             const view = load_report(variant_html(), new Map(), errors);
-            assert(view.window.document.getElementById('gpu_statistics_status').textContent.includes(message));
-            assert(view.window.document.getElementById('gpu_statistics_frame').disabled);
-            for (const row of view.window.document.querySelectorAll('#gpu_table tbody tr'))
-                assert.equal(row.cells[4].textContent, 'Unavailable');
+            const variant_document = view.window.document;
+            assert(variant_document.getElementById('gpu_statistics_status').textContent.includes(message));
+            assert(variant_document.getElementById('gpu_statistics_frame').disabled);
+            const counter_column = pipeline_counter_column(variant_document);
+            assert(counter_column >= 0);
+            for (const row of variant_document.querySelectorAll('#gpu_table tbody tr'))
+                assert.equal(row.cells[counter_column].textContent, 'Unavailable');
             view.window.close();
         }
         if (measured) {

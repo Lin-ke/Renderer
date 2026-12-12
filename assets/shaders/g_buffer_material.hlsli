@@ -6,16 +6,14 @@
 struct PSOutput {
     float4 albedo_ao : SV_TARGET0;
     float4 normal_roughness : SV_TARGET1;
-    float4 material_emission : SV_TARGET2;
+    float4 material : SV_TARGET2;
+    float4 emission : SV_TARGET3;
 };
 
 PSOutput evaluate_material(MaterialParameters params, float3 world_normal, float4 world_tangent,
     float2 uv, bool front_face
-#if defined(GPU_DRIVEN_GBUFFER) || defined(CLUSTER_MATERIAL_RESOLVE)
-    , GpuMaterial material
-#endif
 #ifdef CLUSTER_MATERIAL_RESOLVE
-    , float2 uv_dx, float2 uv_dy
+    , GpuMaterial material, float2 uv_dx, float2 uv_dy
 #endif
 ) {
     PSOutput output;
@@ -33,12 +31,12 @@ PSOutput evaluate_material(MaterialParameters params, float3 world_normal, float
     float roughness_val = params.roughness;
     float metallic_val = params.metallic;
     float ao = 1.0;
-    float emission_val = params.emission;
+    float3 emission = params.emission;
 
     // ARM map takes priority if available (AO=R, Roughness=G, Metallic=B)
     if (params.use_arm_map > 0.5) {
         float3 arm = SAMPLE_TEXTURE(arm_map, texture_indices_0.z).rgb;
-        ao = arm.r;
+        ao = lerp(1.0, arm.r, params.use_packed_occlusion);
         roughness_val *= arm.g;
         metallic_val *= arm.b;
     } else {
@@ -56,7 +54,7 @@ PSOutput evaluate_material(MaterialParameters params, float3 world_normal, float
 
     // Emission map
     if (params.use_emission_map > 0.5) {
-        emission_val *= SAMPLE_TEXTURE(emission_map, texture_indices_1.z).r;
+        emission *= SAMPLE_TEXTURE(emission_map, texture_indices_1.z).rgb;
     }
 
     // Calculate normal
@@ -83,8 +81,11 @@ PSOutput evaluate_material(MaterialParameters params, float3 world_normal, float
     output.albedo_ao = float4(albedo_color, ao);
     // RT1: Normal (RGB) + Roughness (A)
     output.normal_roughness = float4(packed_normal, roughness_val);
-    // RT2: Metallic (R) + Emission (G) + Specular (B) + _padding (A)
-    output.material_emission = float4(metallic_val, emission_val, params.specular, 0.0);
+    float coat = params.clearcoat_roughness > 0.0 ? max(params.clearcoat_roughness, 1.0 / 255.0) : 0.0;
+    output.material = float4(metallic_val, coat, params.specular, 0.0);
+    output.emission = float4(clamp(emission, 0.0, 65504.0), 0.0);
+    // Material alpha carries the validity of this pixel's emission sample.
+    output.material.a = any(output.emission.rgb != 0.0) ? 1.0 : 0.0;
     return output;
 }
 

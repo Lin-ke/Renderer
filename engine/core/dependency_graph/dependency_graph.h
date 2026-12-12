@@ -95,6 +95,8 @@ public:
         return nullptr;
     }
 
+    size_t node_count() const { return nodes_.size(); }
+
 private:
     NodeID next_id_ = 0;
     // Arena-like storage: vector of unique_ptrs ensures pointer stability (heap allocation) 

@@ -21,8 +21,10 @@ struct DrawBatch;
 struct GBufferOutputHandles {
     RDGTextureHandle albedo_ao{UINT32_MAX};
     RDGTextureHandle normal_roughness{UINT32_MAX};
-    RDGTextureHandle material_emission{UINT32_MAX};
+    RDGTextureHandle material{UINT32_MAX};
+    RDGTextureHandle emission{UINT32_MAX};
     RDGTextureHandle depth{UINT32_MAX};
+    std::optional<RDGTextureHandle> cluster_occlusion_hi_z;
 };
 
 /**
@@ -31,13 +33,15 @@ struct GBufferOutputHandles {
  * Layout:
  * - RT0: Albedo (RGB) + AO (A)
  * - RT1: Normal (RGB) + roughness (A) 
- * - RT2: Metallic (R) + emission (G) + specular (B) + _padding (A)
+ * - RT2: Metallic (R) + clearcoat roughness (G) + specular (B) + nonzero emission flag (A)
+ * - RT3: Linear HDR emission (RGB)
  */
 struct GBufferData {
     static constexpr uint32_t ALBEDO_AO_INDEX = 0;
     static constexpr uint32_t NORMAL_ROUGHNESS_INDEX = 1;
-    static constexpr uint32_t MATERIAL_EMISSION_INDEX = 2;
-    static constexpr uint32_t COUNT = 3;
+    static constexpr uint32_t MATERIAL_INDEX = 2;
+    static constexpr uint32_t EMISSION_INDEX = 3;
+    static constexpr uint32_t COUNT = 4;
 };
 
 /**
@@ -70,36 +74,26 @@ struct GBufferPerObjectData {
  * - t5: AO map (when ARM not available)
  * - t6: Emission map
  * 
- * Layout (64 bytes, 16-byte aligned):
- * - offset 0:  albedo (Vec4)
- * - offset 16: roughness (float)
- * - offset 20: metallic (float)
- * - offset 24: emission (float)
- * - offset 28: alpha_clip (float)
- * - offset 32: specular (float)
- * - offset 36: use_albedo_map (float)
- * - offset 40: use_normal_map (float)
- * - offset 44: use_arm_map (float)
- * - offset 48: use_roughness_map (float)
- * - offset 52: use_metallic_map (float)
- * - offset 56: use_ao_map (float)
- * - offset 60: use_emission_map (float)
+ * The layout is shared by the constant buffer and the Cluster structured buffer.
  */
 struct alignas(16) GBufferMaterialData {
-    Vec4 albedo;                 // 16 bytes (offset 0)
-    float roughness;             // 4 bytes (offset 16)
-    float metallic;              // 4 bytes (offset 20)
-    float emission;              // 4 bytes (offset 24)
-    float alpha_clip;            // 4 bytes (offset 28)
-    float specular;              // 4 bytes (offset 32)
-    float use_albedo_map;        // 4 bytes (offset 36)
-    float use_normal_map;        // 4 bytes (offset 40)
-    float use_arm_map;           // 4 bytes (offset 44)
-    float use_roughness_map;     // 4 bytes (offset 48)
-    float use_metallic_map;      // 4 bytes (offset 52)
-    float use_ao_map;            // 4 bytes (offset 56)
-    float use_emission_map;      // 4 bytes (offset 60), total = 64 bytes (16 aligned)
+    Vec4 albedo;
+    Vec3 emission;
+    float alpha_clip;
+    float roughness;
+    float metallic;
+    float specular;
+    float use_albedo_map;
+    float use_normal_map;
+    float use_arm_map;
+    float use_roughness_map;
+    float use_metallic_map;
+    float use_ao_map;
+    float use_emission_map;
+    float use_packed_occlusion = 1.0f;
+    float clearcoat_roughness = 0.0f;
 };
+static_assert(sizeof(GBufferMaterialData) == 80);
 
 /**
  * @brief G-Buffer rendering pass for deferred shading
@@ -122,7 +116,8 @@ public:
      * @return Output handles for downstream passes (e.g. DeferredLightingPass)
      */
     std::optional<GBufferOutputHandles> build(RDGBuilder& builder, RDGTextureHandle depth_target,
-               const std::vector<DrawBatch>& batches, const GBufferOutputHandles* existing_targets = nullptr);
+               const std::vector<DrawBatch>& batches, const GBufferOutputHandles* existing_targets = nullptr,
+               AttachmentLoadOp depth_load = ATTACHMENT_LOAD_OP_LOAD, std::string pass_name = "GBuffer_Pass");
 
     std::string_view get_name() const override { return "GBufferPass"; }
     PassType get_type() const override { return PassType::GBuffer; }
@@ -142,7 +137,8 @@ public:
      */
     static RHIFormat get_albedo_ao_format() { return FORMAT_R8G8B8A8_UNORM; }
     static RHIFormat get_normal_roughness_format() { return FORMAT_R8G8B8A8_UNORM; }
-    static RHIFormat get_material_emission_format() { return FORMAT_R8G8B8A8_UNORM; }
+    static RHIFormat get_material_format() { return FORMAT_R8G8B8A8_UNORM; }
+    static RHIFormat get_emission_format() { return FORMAT_R16G16B16A16_SFLOAT; }
     static RHIFormat get_depth_format() { return FORMAT_D32_SFLOAT; }
     static GBufferOutputHandles create_targets(RDGBuilder& builder, Extent2D extent, RDGTextureHandle depth,
         bool allow_storage = false);
@@ -152,6 +148,7 @@ public:
     static RHISamplerRef create_material_sampler();
 
 private:
+    void create_occlusion_pipeline();
     void create_shaders();
     void create_pipeline();
     void create_uniform_buffers();
@@ -165,6 +162,8 @@ private:
     RHIGraphicsPipelineRef front_cull_pipeline_;
     RHIRootSignatureRef root_signature_;
     RHIDescriptorSetRef descriptor_set_;
+    RHIRootSignatureRef occlusion_root_;
+    RHIComputePipelineRef occlusion_pipeline_;
 
     // Uniform buffers
     RHIBufferRef per_frame_buffer_;   // Slot b0: view, proj, camera

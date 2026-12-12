@@ -208,6 +208,7 @@ bool DX12CommandContext::upload_texture(std::span<const uint8_t> data, const RHI
         destination.SubresourceIndex = texture->get_subresource_index(layers.mip_level, layers.base_array_layer + i);
         command->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
     }
+    dst->record_copy_write();
     staging_bytes_ += layout.total;
     return true;
 }
@@ -262,6 +263,7 @@ void DX12CommandContext::copy_texture(RHITextureRef src, TextureSubresourceLayer
         to.SubresourceIndex = destination->get_subresource_index(destination_layers.mip_level, destination_layers.base_array_layer + i);
         command->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
     }
+    if (count) dst->record_copy_write();
 }
 bool DX12CommandContext::read_texture(RHITextureRef texture, void* data, uint32_t size) {
     auto backend = backend_.lock(); if (!backend || !texture || !data) return false;

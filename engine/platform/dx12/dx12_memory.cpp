@@ -1,4 +1,5 @@
 #include "platform_rhi.h"
+#include "engine/core/utils/profile_probe.h"
 
 #include <algorithm>
 #include <utility>
@@ -24,13 +25,18 @@ void DX12Allocation::Reset() {
 
 DX12Allocation DX12Backend::allocate_memory(const D3D12_HEAP_PROPERTIES& heap, const D3D12_RESOURCE_DESC& desc,
     D3D12_RESOURCE_STATES state, const char* category) {
+    if (!device_) return {};
     ComPtr<ID3D12Resource> resource;
-    if (!device_ || FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state,
-        nullptr, IID_PPV_ARGS(&resource)))) return {};
+    {
+        ProfileCaptureScope scope("DX12CreateCommittedResource");
+        if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state,
+            nullptr, IID_PPV_ARGS(&resource)))) return {};
+    }
     return adopt_memory(std::move(resource), category, false);
 }
 DX12Allocation DX12Backend::adopt_memory(ComPtr<ID3D12Resource> resource, const char* category, bool external) {
     if (!resource) return {};
+    ProfileCaptureScope capture("DX12TrackAllocation");
     std::scoped_lock lock(submission_mutex_);
     const auto description = resource->GetDesc();
     const auto bytes = device_->GetResourceAllocationInfo(0, 1, &description).SizeInBytes;
@@ -49,6 +55,7 @@ void DX12Backend::retire_memory(uint64_t id, ComPtr<ID3D12Resource> resource) {
     retired_memory_.push_back({id, std::move(resource)});
 }
 void DX12Backend::collect_memory() {
+    ProfileCaptureScope capture("DX12CollectRetiredMemory");
     std::vector<RetiredMemory> completed;
     {
         std::scoped_lock lock(retired_memory_mutex_);

@@ -1,10 +1,20 @@
 #pragma once
 
-#include "engine/function/render/rhi/rhi.h"
-#include "engine/function/render/rhi/rhi_command_list.h"
-#include "engine/function/render/graph/rdg_builder.h"
+#include "engine/core/math/math.h"
 #include "engine/function/render/render_resource/texture.h"
 #include <memory>
+
+enum class PanoramaLayout : uint32_t {
+    Legacy,
+    FalcorLeftHanded,
+};
+
+struct PanoramaConversion {
+    PanoramaLayout layout = PanoramaLayout::Legacy;
+    Vec3 sun_direction = Vec3::Zero();
+    float sun_cone_cosine = 1.0f;
+    float sun_radiance_limit = 0.0f;
+};
 
 /**
  * @brief Converts equirectangular panorama texture to cubemap using RDG
@@ -29,7 +39,7 @@ public:
      * @param resolution The resolution of output cubemap faces (default 512)
      * @return The generated cubemap texture, or nullptr on failure
      */
-    TextureRef convert(TextureRef panorama, uint32_t resolution = 512);
+    TextureRef convert(TextureRef panorama, uint32_t resolution = 512, const PanoramaConversion& conversion = {});
 
     /**
      * @brief Check if converter is initialized

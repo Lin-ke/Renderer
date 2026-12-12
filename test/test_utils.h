@@ -138,17 +138,49 @@ class RenderTestApp {
 public:
     using SceneCreateFunc = std::function<bool(const std::string&)>;
     using BuildRDGFunc = std::function<void(class RDGBuilder&, const RenderPacket&)>;
+    using FrameUpdateFunc = std::function<void(int, Scene&, CameraComponent&)>;
+
+    struct CapturedFrame {
+        int frame_index = 0; // 0-based rendered frame index
+        uint32_t width = 0;
+        uint32_t height = 0;
+        std::string label;
+        std::filesystem::path path;
+        std::vector<uint8_t> rgba;
+    };
 
     struct Config {
         std::string scene_path;
         int max_frames = 60;
-        int capture_frame = 30; // 0 to disable
+        int capture_frame = 30; // 1-based single-frame capture; 0 to disable
         std::string screenshot_path; // Empty: build/test-results/<scene-name>.png
+        int capture_start_frame = 0; // 1-based inclusive multi-frame capture start; 0 to disable
+        int capture_end_frame = 0; // 1-based inclusive end; 0 defaults to max_frames
+        std::filesystem::path sequence_dir; // Non-empty: save frame_000.png ... here
+        bool keep_captured_pixels = true;
         SceneCreateFunc create_scene_func = nullptr;
         BuildRDGFunc build_rdg_func = nullptr;  // Custom RDG building function
+        FrameUpdateFunc on_frame = nullptr; // Called before each frame's world tick (0-based frame index)
     };
 
     static bool run(const Config& config, std::vector<uint8_t>& out_screenshot_data, int* out_frames = nullptr);
+    static bool run_sequence(const Config& config, std::vector<CapturedFrame>& out_frames, int* out_total_frames = nullptr);
+};
+
+/**
+ * @brief Temporarily mounts a project directory (e.g. workspace/game) on AssetManager
+ *        for read-only inspection tests and restores TestContext::project_dir() on exit.
+ */
+class ScopedGameProjectMount {
+public:
+    explicit ScopedGameProjectMount(const std::filesystem::path& project_dir);
+    ~ScopedGameProjectMount();
+
+    ScopedGameProjectMount(const ScopedGameProjectMount&) = delete;
+    ScopedGameProjectMount& operator=(const ScopedGameProjectMount&) = delete;
+
+private:
+    bool active_ = false;
 };
 
 /**

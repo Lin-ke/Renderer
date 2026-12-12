@@ -1,83 +1,41 @@
-# GPU Driven 缺口审计与实施顺序
-
-审计时间：2026-11-18。审计基线：`ed7cac3`。第一阶段已实现，最新运行方式见下一节；后面的 1～8 节保留实现前的缺口分析，供后续阶段对照。
-
-目标：Device 通过 RHI 提交少量按 Pipeline/绑定状态分组的间接调用，由 GPU 决定可见对象、实例列表和绘制参数。正常帧不回读可见数来决定 CPU 绘制循环。RenderPacket 继续保留为不可变场景快照，Render 构建 RDG，Device 持有和更新 GPU Scene。
-
-## GPU Driven PBR GBuffer
-
-Renderer Debug 的 **GPU Driven (PBR GBuffer)** 和 Sun Temple 的 `--gpu-driven-gbuffer` 启用实验路径。DX12 设备需要 SM 6.6 及 Resource Binding Tier 3。Shader 构建任务用 Windows SDK 的 DXC 预编译此变体，并在输出目录放置 DXIL 反射需要的 `dxcompiler.dll`。
-
-GPU Scene 为每个实例记录几何页范围、变换和材质索引。视锥剔除生成间接参数和每组 CountBuffer。DepthPrePass 绘制允许参与预处理的组，GBuffer 消费全部可见组，并在像素着色器中处理 Alpha Mask。两遍共用视锥结果，按几何页组合和光栅状态分组。Deferred Lighting 和 Bloom 继续消费原有输出。
-
-Device 为材质 View 分配现有 shader-visible heap 内的持久 SRV 槽位，材质表存储绝对索引供 `ResourceDescriptorHeap` 读取。`DescriptorSet::index_texture()` 在 Device 准备帧时注册本次提交的引用，DX12 保留 View 及其纹理到 GPU 完成。RDG 仍声明采样资源和各缓冲访问。混合 NPR、线框或不满足几何要求的场景回退到常规路径。
-
-在 GPU Driven PBR GBuffer 和 DepthPrePass 启用时，可以用 **Hi-Z occlusion culling** 或 Sun Temple 的 `--hiz` 启用当帧遮挡剔除。DepthPrePass 使用视锥剔除的命令，RDG 根据深度读写依赖生成 R32_FLOAT 最大深度金字塔，再为 GBuffer 生成第二份间接列表。投影矩形扩大一像素并读取所覆盖的所有 Hi-Z 格子，近裁面相交、深度相等或接近时保留实例。常规帧的间接参数和计数全部在 GPU 上消费。
-
-```powershell
-xmake run sun_temple game/assets/sun_temple/source --gpu-driven-gbuffer --bloom --frames 120 --profile-output build/test-results/gpu-driven-gbuffer/sun-temple.json
-xmake run sun_temple game/assets/sun_temple/source --hiz --bloom --frames 120 --profile-output build/test-results/gpu-hiz/sun-temple.json
-xmake run utest "[gpu_driven]"
-```
+# Cluster GPU Driven 渲染
 
 ## Cluster 混合光栅与 Visibility Buffer
 
-Sun Temple 的 `--clusters` 或 Renderer Debug 的 **Cluster hybrid raster (PBR)** 启用 Cluster 光栅和 PBR 着色。该路径需要 Shader Model 6.6、Compute 和 Pixel Shader 的 64 位 Buffer 原子操作及直接索引纹理资源。
+支持 Shader Model 6.6、64 位 Buffer 原子操作及直接索引纹理资源的设备默认使用 Cluster 光栅和 PBR 着色。设备或帧配置不适用时，渲染器自动使用常规路径。
 
-资产包 cooker 使用 meshoptimizer 为静态 Mesh 烘焙 Cluster 和 LOD。每个 Cluster 最多 64 个局部顶点和 124 个三角形。层级和选级误差保存于 Mesh 的可选二进制区段。旧资产包使用原始 Cluster，松散资产首次使用时生成并缓存派生数据。场景实例共享上传到 Device 的几何，运行时按屏幕误差选择 LOD，默认误差 1 像素，可用 `--cluster-lod` 调整。
+资产包 cooker 使用 meshoptimizer 为静态 Mesh 烘焙 Cluster 和 LOD。每个 Cluster 最多 64 个局部顶点和 124 个三角形。层级和选级误差保存于 Mesh 的可选二进制区段。旧资产包使用原始 Cluster，松散资产首次使用时生成并缓存派生数据。场景实例共享上传到 Device 的几何，运行时按屏幕误差选择 LOD，默认误差为 1 像素，可在 Renderer Debug 调整。
 
 1. Main 用当前视图做视锥剔除，用上一帧物体和相机变换查询历史 Hi-Z。候选写入可见与待复查列表。历史无效时，通过视锥测试的 Cluster 直接进入 Main。
-2. 可见的不透明 Cluster 按投影最长边和深度裁剪条件选择软硬路径。软光栅阈值默认 32 像素，可用 `--software-edge-limit` 调整。Main 的 Count、Reserve、Scatter 按最近深度从近到远、同档投影面积从大到小生成不透明硬光栅区间。双面 Masked Cluster 进入单独的硬光栅桶。
-3. 不透明硬光栅通过间接 Draw 为每个区间提交一个实例，读写 D32 做 Early-Z。双面 Masked 硬光栅只读 D32，通过 Alpha 裁剪的片元才写 Visibility Buffer。软光栅为每个区间间接派发一个 64 线程组，缓存变换后的顶点，按 wave 选择矩形或扫描线遍历。三路都在 Graphics Queue 上对共享的 Visibility Buffer 执行 64 位原子深度比较。
+2. 可见的不透明 Cluster 按投影最长边和深度裁剪条件选择软硬路径。软光栅阈值为 32 像素。Main 的 Count、Reserve、Scatter 按最近深度从近到远生成不透明硬光栅区间。双面 Masked Cluster 进入单独的硬光栅桶。
+3. Main 的不透明硬光栅对排序后的区间做三角形计数前缀和，生成只含实际三角形的索引流与间接参数，再通过一次间接索引绘制读写 D32 做 Early-Z。索引保留原区间顺序，片元写回原三角形 ID。紧凑管线不可用或不透明硬光栅区间超过 8192 时，沿用按区间实例化的间接 Draw。GPU 写入命令计数，只执行有几何的绘制。Post 也使用按区间实例化的间接 Draw。双面 Masked 硬光栅只读 D32，通过 Alpha 裁剪的片元才写 Visibility Buffer。软光栅为每个区间间接派发一个 64 线程组，缓存变换后的顶点，按 wave 选择矩形或扫描线遍历。三路都在 Graphics Queue 上对共享的 Visibility Buffer 执行 64 位原子深度比较。
 4. 从 Main 的 Visibility Buffer 直接归约最大深度，构建当帧 Hi-Z 并复查待定 Cluster。复查通过的 Cluster 追加到 Post 的对应光栅列表，再通过间接参数补写共享 Visibility Buffer。
-5. 全屏逐像素 Resolve 读取最近三角形和深度，重建透视校正的 UV、纹理梯度和法线，按常规材质规则写入 GBuffer。最终 Visibility Buffer 生成下一帧的 Hi-Z。两份金字塔都在同一个线程组内归约最多四级。Device 成功提交后发布历史。分辨率变化或帧号不连续时，历史失效。
-6. 背面剔除的不透明 PBR 和双面 Masked PBR 可以进入 Cluster 路径。其余常规 PBR 批次加载 Resolve 输出的 GBuffer 颜色附件和深度后补画。两路共用一次延迟光照。
+5. Software VRS 从 Visibility Buffer 读取最近三角形和深度，用 16 字节材质顶点重建透视校正的 UV、纹理梯度和法线，写入 GBuffer。连续稳定帧复用采样率图，变化帧逐像素求值。最终 Visibility Buffer 更新 Main 的 Hi-Z 纹理作为下一帧历史。更新只调度与视口相交的线程组，沿用 Main 写入填充区的最远深度。每个线程组最多归约四级。Device 成功提交后发布历史。分辨率变化或帧号不连续时，历史失效。
+6. 材质顶点可打包时，背面剔除的不透明 PBR 和双面 Masked PBR 可以进入 Cluster 路径。无法打包材质顶点的网格及其他常规 PBR 批次使用常规 GBuffer 补画。补画复用当帧最终 Cluster Hi-Z，只跳过能证明完全位于前景深度之后的批次，保留等深覆盖和原绘制顺序。自定义 RDG 回调可能改变场景深度，有回调时沿用直接绘制。两路共用一次延迟光照。
+
+Main 的 Masked 硬光栅在 GPU 统计到 1024–4096 个区间时生成紧凑索引，每个区间读取一次 Alpha 贴图索引和阈值。像素仍按原有 UV 梯度和采样器执行 Alpha 裁剪。GPU 通过命令计数选择紧凑索引或原有实例化绘制。
+
+### 方向光阴影
+
+方向光使用未抖动相机拟合光空间投影。`set_cluster_directional_shadows(true)` 开启实验性的 GPU 阴影。支持的原始 Cluster 共用主视图的几何和材质表，从完整候选列表在光空间剔除。Compute 给每个实例预计算矩阵，将通过剔除的 Cluster 按是否 alpha 裁剪和三角形数量压紧，并生成间接参数。硬件光栅将不透明和 alpha 裁剪两组写入原有 D32 阴影图。带简化层级的几何、非 Cluster 材质和部分索引范围仍由原始网格直绘补齐。`[directional_shadow]` 验证画面外 caster、光空间边界和 alpha 孔洞的真实深度输出。
+
+`set_virtual_directional_shadows(true)` 开启双层方向光 clipmap。两级的光空间覆盖宽度分别为 80 和 160 世界单位，每级有 16×16 个 128×128 页。GBuffer 深度按采样层级标记 PCF 所需的页。GPU 只提交与脏页相交的原始 Cluster，两个层级复用同一张 2048² 临时 D32，分别把脏页复制进持久 R32F 图集。延迟光照在近层边缘混合两级，并逐 tap 合并常规直绘深度。
+
+页键对齐到固定光空间网格。相机转动保留驻留，平移跨页后重叠页保持原物理槽，只生成新请求且未驻留的页。光方向、深度范围、caster 几何、变换、alpha 阈值、贴图引用或帧连续性变化时重建受影响层级的映射。可作为 UAV 或渲染目标的 alpha 贴图每帧刷新。`[virtual_shadow]` 回读页表、深度和间接参数，覆盖跨页复用、远层请求和 caster 更新。
 
 ```powershell
 xmake run sun_temple game/assets/sun_temple/source --cook
-xmake run sun_temple game/assets/sun_temple/source --clusters --benchmark --frames 150
+xmake run sun_temple game/assets/sun_temple/source --benchmark --frames 150
 xmake run utest "[gpu_clusters]"
 ```
 
 `--capture-visibility <bin-path>` 在预热帧回读共享 Visibility Buffer。每个像素占 64 位，低 32 位为三角形 ID，高 32 位为深度。功能测试验证剔除、同深度像素、硬光栅排序、LOD、双面 Alpha 裁剪和遮挡变化后的当帧补画。
 
-## 第一阶段：已实现的基础闭环
-
-```text
-Game: RenderPacket（全量候选对象与材质快照）
-Render: GpuDrivenPass::build → 编译 RDG，不进行 CPU 视锥剔除
-Device: 等待 frame slot fence → GpuScene::prepare → 绑定物理 Buffer
-GPU: GpuSceneUpload → ResetDrawCount → CullAndBuildArgs → IndexedIndirect
-```
-
-- `engine/function/render/render_system/gpu_scene.*`：Device 管理对象 StructuredBuffer 和 View 常量。静态 Mesh 上传到普通绘制与 GPU Driven 共用的几何页，GPU Scene 只记录顶点和索引范围。
-- `engine/function/render/render_pass/gpu_driven_pass.*`、`assets/shaders/gpu_driven.hlsl`：GPU 变换 AABB 八角点，进行六平面保守视锥测试，生成可见实例索引、标准五字段 Args 与每页组合的 GPU CountBuffer。每对 position/index 页提交一次 Indexed Indirect，VS 用 `vertex_offset + SV_VertexID` 读取 position 页。
-- 实例索引用实例频率的 uint 顶点流传给 VS，`first_instance` 指向紧凑列表的槽位，再索引对象表；不依赖 `SV_InstanceID` 是否包含起始实例偏移。
-- 对象与上传缓冲按三个 frame slot 分开，复用前等待该 slot 的 fence。静态几何范围地址固定，提交持有几何页直到 GPU 完成。
-- RDG 支持 Buffer 延迟导入/绑定、`indirect_read`、`vertex_read`、`index_read`，以及自定义 Buffer Copy Pass 的 `read_buffer` / `write_buffer` / `execute`。资源依赖使上传和 Args 生产者保持活跃，不靠 `never_cull`。
-- RHI 增加 `RHIIndirectDrawInfo`，包含参数缓冲、64 位偏移、最大数量、可选 stride、GPU CountBuffer 和计数偏移。DX12 缓存标准 Signature；即时和延迟命令都保留所引用的 Buffer。
-
-启用方式：`RenderSystem::enable_gpu_driven_ = true`，经 `make_render_packet()` 捕获到 `RenderPacket::gpu_driven`。也可在 Renderer Debug 中选择 **GPU Driven (solid color)**。默认仍使用原有 PBR 路径。GPU 模式默认按 object ID 生成稳定调试色，可关闭 **Object ID colors**（`gpu_driven_debug_colors_` / Packet 的 `gpu_driven_debug_colors`）查看材质 albedo。
-
-```powershell
-xmake build -a
-xmake run utest "[gpu_driven]"
-xmake run sun_temple game/assets/sun_temple/source --gpu-driven --frames 12 --profile --capture build/test-results/sun-temple-gpu-driven.png --profile-output build/test-results/sun-temple-gpu-driven-profile.json
-```
-
-功能测试位于 `test/render/test_gpu_driven.cpp`：真实 Render/Device 线程、多帧在途、不同几何与非零索引偏移、对象增删/重排、空列表、六平面剔除、部分越界和多工作组。回读像素与 GPU 可见数量；参数偏移、padded stride、Count=0 和数量上限也执行实际绘制，覆盖即时/延迟命令与 Indirect Dispatch。
-
-本阶段使用静态 GPU_ONLY float3 position / uint32 index，只输出不透明纯色（object ID 调试色，或材质 albedo，缺失时白色），采用双面绘制与深度测试。剔除使用单次一维 SM5 Dispatch，候选数量上限为 65,535 × 64。几何源缓冲内容视为不可变，替换几何时提供新的源缓冲引用；尚未实现细粒度几何分配与增量更新。对象表每帧全量上传，逻辑 object ID 随快照保存，GPU 使用该帧稠密实例索引。
-
-尚未接入贴图、PBR 光照、Alpha Mask、材质状态分组、GPU LOD/HZB、Visibility Buffer 或 shading bins；这些属于 B/C 阶段。Sun Temple 纯色模式用于验证真实场景的几何和提交链路，不能与原有 PBR 作同画质性能对照。正常渲染没有可见数回读；现有 `FrameStats::visible_batches` 仅代表 CPU 路径，GPU 模式填零。
-
-普通 PBR 路径用同一几何页构建顶点和索引 View，范围保留 Mesh 自己的偏移与大小。当前几何页按类型和 stride 分配，典型容量为 16 MiB，写满再创建新页。页内范围随页一起回收。
-
-验证记录（Debug）：`xmake build -a` 成功；`xmake run utest` 通过 45 个用例、734 个断言。Sun Temple 的 1,056 个网格实例完成 12 帧 Game/Render/Device 提交，报告包含 12 张 RDG 图和 12 帧 GPU 记录，退出前 DX12 调试消息检查通过。输出为 `build/test-results/sun-temple-gpu-driven.png` 和 `sun-temple-gpu-driven-profile.json/.html`。
-
-Release 性能复测见 [第一阶段 Profile](../doc/optimization/gpu_driven_stage_a/README.md)：当前尚未测到帧率提升，完整图采集会显著放大开销；非采集吞吐与采集热点分开报告。
+早期按实例提交的 GPU Driven 实验记录见 [第一阶段 Profile](../doc/optimization/gpu_driven_stage_a/README.md)。
 
 ## 实现前的审计基线
+
+以下为 2026-11-18 基于 `ed7cac3` 的历史记录。
 
 ## 已有基础
 

@@ -596,6 +596,7 @@ public:
     std::vector<uint8_t> compile_shader(const char* source, const char* entry, const char* profile) override final;
     bool supports_direct_resource_indexing() const override { return directly_indexed_resources_; }
     bool supports_int64_buffer_atomics() const override { return int64_buffer_atomics_; }
+    bool supports_typed_texture_store(RHIFormat format) const override;
 
     GPUProfilerRef create_gpu_profiler() override final;
 

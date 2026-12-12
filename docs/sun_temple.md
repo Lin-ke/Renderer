@@ -27,7 +27,7 @@ WASD 移动，右键拖动转向，Space/Ctrl 升降，Ctrl+S 保存场景。
 `--project <目录>` 将导入与原生加载指向该项目的 `assets` 目录，便于独立验证重新导入的资源。
 `--bloom` 开启半分辨率亮部提取与横纵高斯模糊，参数默认 threshold=0.25、intensity=0.8。游戏编辑器的 Renderer Debug 面板也提供 Bloom 开关和参数。
 
-`--gpu-driven` 启用第一阶段的 GPU 视锥剔除与 Indexed Indirect 纯色几何路径，默认关闭。它用于验证真实三线程场景提交，当前不包含 PBR/贴图和 Alpha Mask，不能与默认路径作同画质性能对照。运行和实现边界见 [gpu_driven.md](gpu_driven.md)。
+启动时会自动检测 Cluster 支持。符合条件的设备和网格使用 Cluster 混合光栅及 Hi-Z，其他网格或设备使用常规渲染。实现见 [Cluster GPU Driven 渲染](gpu_driven.md)。
 
 ```powershell
 xmake f --mode=release

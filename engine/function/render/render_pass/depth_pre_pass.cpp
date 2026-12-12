@@ -139,12 +139,7 @@ void DepthPrePass::build(RDGBuilder& builder, RDGTextureHandle depth_target, con
     for (const auto& batch : batches)
         rp_builder.vertex_read(batch.vertex_buffer).index_read(batch.index_buffer);
 
-    // Get extent for viewport
-    Extent2D extent = {1280, 720};
-    auto* render_system = EngineContext::render_system();
-    if (render_system && render_system->get_swapchain()) {
-        extent = render_system->get_swapchain()->get_extent();
-    }
+    const auto extent = builder.get_texture_extent(depth_target);
 
     rp_builder.execute([this, batches, extent, frame_data = per_frame_data_](RDGPassContext context) {
         RHICommandListRef cmd = context.command;

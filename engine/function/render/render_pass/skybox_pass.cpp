@@ -17,6 +17,7 @@ SkyboxPass::SkyboxPass() = default;
 
 SkyboxPass::~SkyboxPass() {
     if (pipeline_) pipeline_->destroy();
+    if (hdr_pipeline_) hdr_pipeline_->destroy();
     if (root_signature_) root_signature_->destroy();
     if (per_frame_buffer_) per_frame_buffer_->destroy();
     if (per_object_buffer_) per_object_buffer_->destroy();
@@ -218,6 +219,8 @@ void SkyboxPass::create_pipeline() {
     }
     
     pipeline_ = backend->create_graphics_pipeline(pipe_info);
+    pipe_info.color_attachment_formats[0] = FORMAT_R16G16B16A16_SFLOAT;
+    hdr_pipeline_ = backend->create_graphics_pipeline(pipe_info);
     if (!pipeline_) {
         ERR(LogSkyboxPass, "Failed to create graphics pipeline");
     }
@@ -330,7 +333,9 @@ void SkyboxPass::build(RDGBuilder& builder) {
 void SkyboxPass::build(RDGBuilder& builder, RDGTextureHandle color_target,
                        RDGTextureHandle depth_target, const Mat4& view, const Mat4& proj,
                        const std::vector<SkyboxDrawData>& skyboxes) {
-    if (!initialized_ || !pipeline_) {
+    const auto pipeline = builder.get_texture_format(color_target) == FORMAT_R16G16B16A16_SFLOAT
+        ? hdr_pipeline_ : pipeline_;
+    if (!initialized_ || !pipeline) {
         WARN(LogSkyboxPass, "SkyboxPass not initialized");
         return;
     }
@@ -375,7 +380,7 @@ void SkyboxPass::build(RDGBuilder& builder, RDGTextureHandle color_target,
             .depth_stencil(depth_target, ATTACHMENT_LOAD_OP_LOAD, ATTACHMENT_STORE_OP_DONT_CARE, 
                           1.0f, 0, {}, true);  // Read-only depth
         const auto cube_view = pass.sample_view(skybox.texture);
-        pass.execute([this, frame_data, model, skybox, cube_view,
+        pass.execute([this, frame_data, model, skybox, cube_view, pipeline,
                      vertex_buffer, index_buffer, index_count](RDGPassContext context) {
                 RHICommandListRef cmd = context.command;
                 if (!cmd) {
@@ -383,7 +388,7 @@ void SkyboxPass::build(RDGBuilder& builder, RDGTextureHandle color_target,
                     return;
                 }
                 
-                cmd->set_graphics_pipeline(pipeline_);
+                cmd->set_graphics_pipeline(pipeline);
                 
                 // Update and bind per-frame buffer
                 if (per_frame_buffer_) {

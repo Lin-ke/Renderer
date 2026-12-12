@@ -9,6 +9,7 @@
 #include <bit>
 #include <cstring>
 #include <limits>
+#include <memory>
 
 namespace {
 size_t bc_block_size(RHIFormat format) {
@@ -78,14 +79,26 @@ size_t peek_hdr_rgba_size(std::span<const uint8_t> bytes) {
     if (!stbi_is_hdr_from_memory(bytes.data(), size)) return 0;
     int width = 0, height = 0, channels = 0;
     if (!stbi_info_from_memory(bytes.data(), size, &width, &height, &channels) || width <= 0 || height <= 0) return 0;
-    const uint64_t rgba_bytes = uint64_t(width) * uint64_t(height) * 4;
+    const uint64_t rgba_bytes = uint64_t(width) * uint64_t(height) * 4 * sizeof(float);
     return rgba_bytes <= (std::numeric_limits<size_t>::max)() ? static_cast<size_t>(rgba_bytes) : 0;
 }
 
 std::optional<DecodedImage> decode_image_rgba(std::span<const uint8_t> bytes) {
     if (bytes.empty()) return std::nullopt;
     DecodedImage result;
-    if (bytes.size() >= 4 && std::memcmp(bytes.data(), "DDS ", 4) == 0) {
+    if (const auto hdr_size = peek_hdr_rgba_size(bytes)) {
+        int width = 0, height = 0, channels = 0;
+        const std::unique_ptr<float, decltype(&stbi_image_free)> pixels(
+            stbi_loadf_from_memory(bytes.data(), static_cast<int>(bytes.size()), &width, &height, &channels, 4),
+            stbi_image_free);
+        if (!pixels || width <= 0 || height <= 0 || size_t(width) * height * 4 * sizeof(float) != hdr_size)
+            return std::nullopt;
+        result.width = static_cast<uint32_t>(width);
+        result.height = static_cast<uint32_t>(height);
+        result.hdr = true;
+        const auto* data = reinterpret_cast<const uint8_t*>(pixels.get());
+        result.pixels.assign(data, data + hdr_size);
+    } else if (bytes.size() >= 4 && std::memcmp(bytes.data(), "DDS ", 4) == 0) {
         DirectX::TexMetadata metadata;
         DirectX::ScratchImage source, converted;
         if (FAILED(DirectX::LoadFromDDSMemory(bytes.data(), bytes.size(), DirectX::DDS_FLAGS_NONE,

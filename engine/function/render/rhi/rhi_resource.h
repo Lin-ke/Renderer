@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/function/render/rhi/rhi_structs.h"
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -150,11 +151,18 @@ public:
 
     inline const RHITextureInfo& get_info() const { return info_; }
 
+    // Recorded uploads and copies invalidate consumers that cache sampled contents.
+    uint64_t copy_revision() const { return copy_revision_.load(std::memory_order_relaxed); }
+    void record_copy_write() { copy_revision_.fetch_add(1, std::memory_order_relaxed); }
+
 protected:
     RHITextureInfo info_;
 
     TextureSubresourceRange default_range_ = {};
     TextureSubresourceLayers default_layers_ = {};
+
+private:
+    std::atomic<uint64_t> copy_revision_ = 0;
 };
 
 class RHISampler : public RHIResource {

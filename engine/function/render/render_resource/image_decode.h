@@ -13,10 +13,10 @@ struct DecodedImage {
     uint32_t width = 0;
     uint32_t height = 0;
     std::vector<uint8_t> pixels;
+    bool hdr = false;
 };
 
-// Decode a single 2D image to tightly packed RGBA8. Color space is selected by
-// the Texture's RHI format, so data maps keep their original channel values.
+// Decode to tightly packed linear RGBA32F for Radiance HDR, or RGBA8 for LDR.
 std::optional<DecodedImage> decode_image_rgba(std::span<const uint8_t> bytes);
 size_t peek_hdr_rgba_size(std::span<const uint8_t> bytes);
 

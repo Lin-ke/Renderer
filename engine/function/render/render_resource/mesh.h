@@ -63,6 +63,7 @@ public:
     inline const std::vector<Vec3>& get_colors() const { return color_; }
     // Front faces use counter-clockwise winding in the rasterizer.
     inline const std::vector<uint32_t>& get_indices() const { return index_; }
+    uint64_t visibility_geometry_hash();
     inline const std::vector<IVec4>& get_bone_indices() const { return bone_index_; }
     inline const std::vector<Vec4>& get_bone_weights() const { return bone_weight_; }
 
@@ -125,7 +126,10 @@ public:
     template<class Archive>
     void serialize(Archive& ar) {
         std::scoped_lock lock(cluster_mutex_);
-        if constexpr (Archive::is_loading::value) cluster_geometry_.reset();
+        if constexpr (Archive::is_loading::value) {
+            cluster_geometry_.reset();
+            visibility_hash_.reset();
+        }
         ar(cereal::base_class<Asset>(this));
         ar(cereal::make_nvp("name", name_));
         const auto cluster_archive = serialize_vertices(ar);
@@ -236,6 +240,7 @@ private:
     std::vector<uint32_t> index_;
     std::vector<BoneInfo> bones_;
     std::mutex cluster_mutex_;
+    std::optional<uint64_t> visibility_hash_;
     std::shared_ptr<render::MeshClusterGeometry> cluster_geometry_;
 
     // Bounding volumes

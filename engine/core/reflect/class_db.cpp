@@ -42,6 +42,11 @@ const ClassInfo* ClassDB::get_class_info(std::string_view class_name) const {
     return it != classes_.end() ? &it->second : nullptr;
 }
 
+const ClassInfo* ClassDB::get_native_type(std::type_index type) const {
+    const auto it = native_types_.find(type);
+    return it == native_types_.end() ? nullptr : it->second;
+}
+
 
 std::vector<const PropertyInfo*> ClassDB::get_all_properties(std::string_view class_name) const {
     std::vector<const PropertyInfo*> result;

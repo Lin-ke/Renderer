@@ -17,7 +17,7 @@ struct NPRPerFrameData {
     Mat4 view;
     Mat4 proj;
     Vec3 camera_pos;
-    float _padding;
+    uint32_t linear_output = 0;
     
     // Directional light
     Vec3 light_dir;
@@ -138,6 +138,7 @@ private:
     
     // Pipelines
     RHIGraphicsPipelineRef solid_pipeline_;
+    RHIGraphicsPipelineRef hdr_pipeline_;
     RHIGraphicsPipelineRef wireframe_pipeline_;
     RHIGraphicsPipelineRef pipeline_;
     RHIRootSignatureRef root_signature_;

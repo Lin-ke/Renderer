@@ -119,7 +119,7 @@ public:
     void imgui_render_draw_data(std::shared_ptr<ImDrawData> draw_data);
 
 protected:
-    friend class RDGBuilder;
+    friend class RDGExecution;
     CommandListInfo info_;
     memory::LinearArena arena_{64 * 1024, memory::Category::RenderGraph};
     std::vector<RHICommand*> commands_;

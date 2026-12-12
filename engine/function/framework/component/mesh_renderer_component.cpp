@@ -159,11 +159,15 @@ bool outside_frustum(const BoundingBox& box, const Frustum& frustum) {
 } // namespace
 
 bool MeshRendererComponent::is_visible(const render::DrawBatch& batch, const Mat4& view_projection) {
-    return !outside_frustum(batch.bounds, local_frustum(batch.model_matrix * view_projection));
+    return is_visible(batch.bounds, batch.model_matrix * view_projection);
+}
+
+bool MeshRendererComponent::is_visible(const BoundingBox& bounds, const Mat4& model_to_clip) {
+    return !outside_frustum(bounds, local_frustum(model_to_clip));
 }
 
 void MeshRendererComponent::collect_draw_batch(std::vector<render::DrawBatch>& batches, const Mat4* view_projection,
-    bool cluster_geometry) {
+    bool cluster_geometry, bool pvs_geometry) {
     if (!model_ || !get_owner()) return;
     auto transform = get_owner()->get_component<TransformComponent>();
     if (!transform) return;
@@ -177,6 +181,8 @@ void MeshRendererComponent::collect_draw_batch(std::vector<render::DrawBatch>& b
         if (frustum && outside_frustum(mesh->get_bounding_box(), *frustum)) continue;
         render::DrawBatch batch;
         if (cluster_geometry) batch.cluster_geometry = mesh->prepare_cluster_geometry();
+        if (pvs_geometry && mesh->get_bone_indices().empty())
+            batch.pvs_geometry_hash = mesh->visibility_geometry_hash();
         batch.bounds = mesh->get_bounding_box();
         batch.object_id = (i < object_ids_.size()) ? object_ids_[i] : 0;
         auto vb = mesh->get_vertex_buffer();

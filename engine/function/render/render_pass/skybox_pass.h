@@ -70,6 +70,7 @@ private:
 
     // Pipeline
     RHIGraphicsPipelineRef pipeline_;
+    RHIGraphicsPipelineRef hdr_pipeline_;
     RHIRootSignatureRef root_signature_;
     RHIDescriptorSetRef descriptor_set_;
 

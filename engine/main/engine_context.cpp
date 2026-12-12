@@ -10,6 +10,8 @@
 #include "engine/function/framework/scene.h"
 #include "engine/function/framework/entity.h"
 #include "engine/function/framework/component/camera_component.h"
+#include "engine/core/reflect/remote_inspector.h"
+#include "engine/main/runtime_reflection.h"
 
 #include <windows.h>
 #include <chrono>
@@ -76,6 +78,11 @@ void EngineContext::init(std::bitset<8> mode) {
         context->device_thread_ = std::make_unique<std::jthread>([context] { context->device_loop(); });
         context->render_thread_ = std::make_unique<std::jthread>([context] { context->render_loop(); });
     }
+    wchar_t inspector_enabled[2]{};
+    if (GetEnvironmentVariableW(L"RENDERER_REMOTE_INSPECTOR", inspector_enabled, 2) == 1 && inspector_enabled[0] == L'1') {
+        instance_->remote_inspector_ = create_runtime_inspector(*instance_);
+        if (instance_->remote_inspector_) INFO(LogEngine, "Runtime inspector enabled for PID {}", GetCurrentProcessId());
+    }
 }
 
 static void dispatch_sent_window_messages() {
@@ -95,7 +102,9 @@ bool EngineContext::render_frame() {
     auto packet = context->render_system_->make_render_packet(scene, nullptr, context->next_frame_id_++);
     context->current_frame_index_ = static_cast<uint32_t>(context->next_frame_id_ % FRAMES_IN_FLIGHT);
     if (!context->render_thread_) {
-        return context->render_system_->tick(packet);
+        const bool success = context->render_system_->tick(packet);
+        if (context->remote_inspector_) context->remote_inspector_->pump(success ? std::optional(frame_id) : std::nullopt);
+        return success;
     }
 
     std::unique_lock lock(context->pipeline_mutex_);
@@ -106,7 +115,11 @@ bool EngineContext::render_frame() {
         dispatch_sent_window_messages();
         lock.lock();
     }
-    if (context->render_failed_) return false;
+    if (context->render_failed_) {
+        lock.unlock();
+        if (context->remote_inspector_) context->remote_inspector_->pump(std::nullopt);
+        return false;
+    }
     const auto enqueued = CpuProfiler::get_timestamp();
     ProfileSession::instance().record("FrameBackpressure", wait_start, enqueued, profile_context, packet.profile_generation);
     packet.profile_queued_at = enqueued;
@@ -114,6 +127,7 @@ bool EngineContext::render_frame() {
     ++context->pending_frames_;
     lock.unlock();
     context->pipeline_cv_.notify_all();
+    if (context->remote_inspector_) context->remote_inspector_->pump(frame_id);
     return true;
 }
 
@@ -231,6 +245,7 @@ void EngineContext::exit() {
 		return;
 	}
 
+    instance_->remote_inspector_.reset();
     wait_for_render();
     instance_->thread_pool_.reset();
     {
@@ -306,6 +321,7 @@ void EngineContext::main_loop_internal() {
 		}
 
         if (instance_->render_system_ && !render_frame()) break;
+        if (!instance_->render_system_ && instance_->remote_inspector_) instance_->remote_inspector_->pump(std::nullopt);
 
 		// End frame for profiler (prepares for next frame)
 		Profiler::get().end_frame();

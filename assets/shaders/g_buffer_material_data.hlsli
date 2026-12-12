@@ -3,10 +3,10 @@
 
 struct MaterialParameters {
     float4 albedo;
+    float3 emission;
+    float alpha_clip;
     float roughness;
     float metallic;
-    float emission;
-    float alpha_clip;
     float specular;
     float use_albedo_map;
     float use_normal_map;
@@ -15,6 +15,8 @@ struct MaterialParameters {
     float use_metallic_map;
     float use_ao_map;
     float use_emission_map;
+    float use_packed_occlusion;
+    float clearcoat_roughness;
 };
 
 struct GpuMaterial {

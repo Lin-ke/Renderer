@@ -26,6 +26,7 @@ NPRForwardPass::NPRForwardPass() = default;
 
 NPRForwardPass::~NPRForwardPass() {
     if (solid_pipeline_) solid_pipeline_->destroy();
+    if (hdr_pipeline_) hdr_pipeline_->destroy();
     if (wireframe_pipeline_) wireframe_pipeline_->destroy();
     if (root_signature_) root_signature_->destroy();
     if (per_frame_buffer_) per_frame_buffer_->destroy();
@@ -332,6 +333,10 @@ void NPRForwardPass::create_pipeline() {
         ERR(LogNPRForwardPass, "Failed to create solid graphics pipeline");
         return;
     }
+    const auto display_format = pipe_info.color_attachment_formats[0];
+    pipe_info.color_attachment_formats[0] = FORMAT_R16G16B16A16_SFLOAT;
+    hdr_pipeline_ = backend->create_graphics_pipeline(pipe_info);
+    pipe_info.color_attachment_formats[0] = display_format;
     
     // Create wireframe pipeline
     pipe_info.rasterizer_state.fill_mode = FILL_MODE_WIREFRAME;
@@ -670,17 +675,16 @@ void NPRForwardPass::record_batches(RHICommandListRef cmd, const std::vector<Dra
 void NPRForwardPass::build(RDGBuilder& builder, RDGTextureHandle color_target, 
                            RDGTextureHandle depth_target,
                            const std::vector<DrawBatch>& batches) {
-    if (!initialized_ || !pipeline_) {
-        ERR(LogNPRForwardPass, "Build failed: not initialized or no pipeline");
+    const bool hdr = builder.get_texture_format(color_target) == FORMAT_R16G16B16A16_SFLOAT;
+    const auto pipeline = hdr ? hdr_pipeline_ : pipeline_;
+    if (!initialized_ || !pipeline) {
+        ERR(LogNPRForwardPass, "NPR pipeline for the scene color format is unavailable");
         return;
     }
     
-    // Get extent from render system (color_target doesn't have direct extent access)
-    Extent2D extent = {1280, 720};  // Default fallback
+    const auto size = builder.get_texture_extent(color_target);
+    const Extent2D extent{size.width, size.height};
     auto* render_system = EngineContext::render_system();
-    if (render_system && render_system->get_swapchain()) {
-        extent = render_system->get_swapchain()->get_extent();
-    }
     
     // Create render pass
     auto rp_builder = builder.create_render_pass("NPRForwardPass")
@@ -717,8 +721,10 @@ void NPRForwardPass::build(RDGBuilder& builder, RDGTextureHandle color_target,
         }
     }
     
+    auto frame_data = per_frame_data_;
+    frame_data.linear_output = static_cast<uint32_t>(hdr);
     rp_builder.execute([this, draws = std::move(draws), draw_views = std::move(draw_views), extent,
-                        frame_data = per_frame_data_, pipeline = pipeline_](RDGPassContext context) {
+                        frame_data, pipeline](RDGPassContext context) {
         record_batches(context.command, draws, extent, frame_data, pipeline, {}, &context, draw_views);
     })
     .finish();

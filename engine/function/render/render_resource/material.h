@@ -7,6 +7,7 @@
 #include "engine/function/asset/asset_macros.h"
 #include "engine/core/reflect/math_reflect.h"
 #include "engine/core/log/Log.h"
+#include <algorithm>
 #include <array>
 #include <vector>
 #include <cstdint>
@@ -135,6 +136,14 @@ using MaterialRef = std::shared_ptr<Material>;
 // PBR Material - manages its own textures and parameters
 // ============================================================================
 
+struct MaterialTransmission {
+    float ior = 0.0f;
+    float roughness = 0.0f;
+    Vec3 absorption = Vec3::Zero();
+    uint32_t priority = 0;
+    bool thin = false;
+};
+
 class PBRMaterial : public Material {
 public:
     PBRMaterial();
@@ -150,6 +159,25 @@ public:
     void set_roughness(float roughness) { roughness_ = roughness; update(); }
     void set_metallic(float metallic) { metallic_ = metallic; update(); }
     void set_specular(float specular) { specular_ = specular; update(); }
+    void set_clearcoat_roughness(float roughness) {
+        floats_[clearcoat_roughness_parameter] = std::clamp(roughness, 0.0f, 1.0f);
+        mark_dirty();
+    }
+    void set_transmission(const MaterialTransmission& transmission) {
+        floats_[transmission_ior_parameter] = transmission.ior;
+        floats_[transmission_roughness_parameter] = transmission.roughness;
+        colors_[transmission_absorption_parameter] = {
+            transmission.absorption.x, transmission.absorption.y, transmission.absorption.z, 0.0f};
+        ints_[transmission_priority_parameter] = static_cast<int32_t>(transmission.priority);
+        ints_[transmission_thin_parameter] = transmission.thin ? 1 : 0;
+        mark_dirty();
+    }
+    void set_packed_occlusion_enabled(bool enabled) {
+        if (enabled == packed_occlusion_enabled()) return;
+        ints_[packed_occlusion_disabled_parameter] = enabled ? 0 : 1;
+        mark_dirty();
+        update();
+    }
     
     // Generic parameters
     void set_int(int32_t data, uint32_t index) { 
@@ -185,6 +213,14 @@ public:
     inline float get_roughness() const { return roughness_; }
     inline float get_metallic() const { return metallic_; }
     inline float get_specular() const { return specular_; }
+    float get_clearcoat_roughness() const { return floats_[clearcoat_roughness_parameter]; }
+    MaterialTransmission get_transmission() const {
+        const auto& absorption = colors_[transmission_absorption_parameter];
+        return {floats_[transmission_ior_parameter], floats_[transmission_roughness_parameter],
+            {absorption.x, absorption.y, absorption.z}, static_cast<uint32_t>(ints_[transmission_priority_parameter]),
+            ints_[transmission_thin_parameter] != 0};
+    }
+    bool packed_occlusion_enabled() const { return ints_[packed_occlusion_disabled_parameter] == 0; }
     inline int32_t get_int(uint32_t index) const { return ints_[index]; }
     inline float get_float(uint32_t index) const { return floats_[index]; }
     inline Vec4 get_color(uint32_t index) const { return colors_[index]; }
@@ -234,6 +270,14 @@ protected:
     float metallic_ = 0.0f;
     float specular_ = 1.0f;  // Specular multiplier for F0 (default 1.0 = standard 0.04)
 
+    // Reserve a slot in the serialized material parameters so existing binary assets retain their layout.
+    static constexpr uint32_t clearcoat_roughness_parameter = 5; // Zero disables the full-coverage dielectric layer.
+    static constexpr uint32_t transmission_ior_parameter = 6;
+    static constexpr uint32_t transmission_roughness_parameter = 7;
+    static constexpr uint32_t transmission_absorption_parameter = 7;
+    static constexpr uint32_t transmission_priority_parameter = 5;
+    static constexpr uint32_t transmission_thin_parameter = 6;
+    static constexpr uint32_t packed_occlusion_disabled_parameter = 7;
     std::array<int32_t, 8> ints_ = { 0 };
     std::array<float, 8> floats_ = { 0.0f };
     std::array<Vec4, 8> colors_ = { Vec4::Zero() };

@@ -137,7 +137,7 @@ void ProfileSession::add_gpu_frame(std::string json) {
     gpu_frames_.push_back(std::move(json));
 }
 
-bool ProfileSession::write(const std::filesystem::path& path) const {
+bool ProfileSession::write(const std::filesystem::path& path, const ProfilePixCapture* pix_capture) const {
     std::unique_lock lock(mutex_);
     if (generation() || !end_ || pending_graphs_ || ending_) return false;
     std::error_code error;
@@ -201,6 +201,33 @@ bool ProfileSession::write(const std::filesystem::path& path) const {
     writer.Key("gpu_frames"); writer.StartArray();
     for (const auto& frame : gpu_frames_) writer.RawValue(frame.data(), frame.size(), json::kObjectType);
     writer.EndArray();
+    if (pix_capture) {
+        writer.Key("pix_gpu_capture"); writer.StartObject();
+        writer.Key("source"); writer.String("PIX GPU Capture replay");
+        writer.Key("status"); writer.String(profile_pix_status_name(pix_capture->status));
+        if (pix_capture->status == ProfilePixStatus::Available) {
+            writer.Key("frame_id"); writer.Uint64(pix_capture->frame_id);
+        }
+        writer.Key("columns"); writer.StartArray();
+        for (const auto& name : pix_capture->columns) writer.String(name.c_str());
+        writer.EndArray();
+        writer.Key("passes"); writer.StartArray();
+        for (const auto& pass : pix_capture->passes) {
+            writer.StartObject();
+            writer.Key("pass_id"); writer.Uint(pass.pass_id);
+            writer.Key("name"); writer.String(pass.name.c_str());
+            writer.Key("counters"); writer.StartObject();
+            for (size_t i = 0; i < pix_capture->columns.size(); ++i) {
+                writer.Key(pix_capture->columns[i].c_str());
+                if (i < pass.values.size() && pass.values[i]) writer.Double(*pass.values[i]);
+                else writer.Null();
+            }
+            writer.EndObject();
+            writer.EndObject();
+        }
+        writer.EndArray();
+        writer.EndObject();
+    }
     std::ostringstream serialized;
     { cereal::JSONOutputArchive archive(serialized); archive(cereal::make_nvp("samples", memory_samples_)); }
     json::Document document;

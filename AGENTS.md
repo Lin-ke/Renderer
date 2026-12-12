@@ -4,6 +4,9 @@
 
 基于C++20的实时渲染引擎，DirectX 12 后端，ECS架构，支持反射和资源管理。
 
+Interview user for any ambiguities or open issues.
+
+
 ---
 
 ## 项目结构
@@ -24,7 +27,7 @@ engine/
 
 ```bash
 xmake f -c --vs=2022 --mode=debug    # 配置
-xmake build engine game utest        # 构建
+xmake build                         # 构建默认目标
 xmake run utest "[tag]"              # 测试
 ```
 
@@ -64,7 +67,11 @@ auto* render_res    = EngineContext::render_resource(); // 渲染资源管理
 
 ### Tick System
 
-分层传播：EngineContext -> World -> Scene -> Entity -> Component，使用 `delta_time` 保证帧率无关。
+`EngineContext` 调用 `World::tick(delta_time)`。World 按注册顺序执行 `add_system()` 注册的系统，再沿 Scene -> Entity -> Component 刷新旧组件，随后提取渲染数据。暂停 World 时跳过这两步。
+
+系统用 `Scene::query<T, const U>(callback)` 遍历根实体及子实体，回调接收实体和组件引用。`const U` 声明只读访问，结构变更放在查询结束后。通过 `world->add_system(MoveSystem::update)` 启用移动系统。
+
+`World::enable_physics()` 启用 Jolt。物理在场景系统之后、组件 tick 之前以 60 Hz 推进。给根实体添加 `ColliderComponent` 配置世界单位的盒或球，添加 `RigidBodyComponent` 后成为动态刚体，由物理系统更新 Transform。运行 `xmake run physics_bucket` 查看 500 球落桶示例，加 `--benchmark` 测量完整帧吞吐。
 
 ### Asset System
 
@@ -192,17 +199,21 @@ RHIGraphicsPipelineRef pipeline = backend->create_graphics_pipeline(info);
 ## Agent工作流
 
 0. 按需读取./docs
-1. **编码**：遵循代码风格，禁止占位符
-2. **测试**：在 `test/` 编写测试用例
-3. **验证**：`xmake run utest` 直到通过
-4. **总结**：
+1. Interview user for any ambiguities or open issues.
+2. **编码**：遵循代码风格，禁止占位符
+3. **测试**：在 `test/` 编写测试用例
+4. **验证**：`xmake run utest` 直到通过
+5. **总结**：
    - "I have": 做了什么
    - "I omitted": 省略了什么及理由
    - 更新AGENTS.md（如必要）
+   - 询问用户是否提交
+
 
 ## Docs
 Profile 采集、JSON 与离线 HTML 报告导出：`docs/profile.md`。
-GPU Driven 第一阶段、Device GPU Scene、间接参数与后续计划：`docs/gpu_driven.md`。
+运行中截图、渲染开关 A/B 对比和性能采样：`docs/runtime_inspector.md`。
+默认 Cluster GPU Driven、Hi-Z、可见性缓冲与自动回退见 `docs/gpu_driven.md`。
 DX12 后端、DescriptorSet 绑定、隐藏窗口截图测试：`docs/dx12.md`。
 渲染后端为 DX12。Shader 资源必须通过 RootSignature 布局和 DescriptorSet 绑定，不能恢复逐槽位的 CommandList 资源绑定 API。测试使用隐藏窗口，通过截图和像素验证输出。
 RDG 编译、拓扑排序、剔除、显式依赖与资源提取：`docs/rdg.md`。图外副作用必须用 `never_cull()` 标记，资源访问必须声明，不能依赖 Pass 创建顺序代替数据依赖。

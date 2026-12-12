@@ -12,19 +12,30 @@ DrawMaterial snapshot_material(const Material& material) {
     result.pass_mask = material.render_pass_mask();
     result.cull_mode = material.cull_mode();
     result.use_for_depth_pass = material.use_for_depth_pass();
+    result.cast_shadow = material.cast_shadow();
 
     if (const auto* pbr = dynamic_cast<const PBRMaterial*>(&material)) {
+        const auto transmission = pbr->get_transmission();
+        if (transmission.ior >= 1.0f) {
+            result.transmission = transmission;
+            result.pass_mask = PASS_MASK_TRANSPARENT_PASS;
+            result.use_for_depth_pass = false;
+            result.cast_shadow = false;
+            return result;
+        }
         const std::array textures{
             pbr->get_diffuse_texture(), pbr->get_normal_texture(), pbr->get_arm_texture(),
             pbr->get_roughness_texture(), pbr->get_metallic_texture(), pbr->get_ao_texture(),
             pbr->get_emission_texture()
         };
         for (size_t i = 0; i < textures.size(); ++i) result.textures[i] = rhi_texture(textures[i]);
+        const auto emission = pbr->get_emission();
         result.pbr = GBufferMaterialData{
-            pbr->get_diffuse(), pbr->get_roughness(), pbr->get_metallic(), pbr->get_emission().x,
-            pbr->get_alpha_clip(), pbr->get_specular(),
+            pbr->get_diffuse(), {emission.x, emission.y, emission.z}, pbr->get_alpha_clip(),
+            pbr->get_roughness(), pbr->get_metallic(), pbr->get_specular(),
             float(bool(textures[0])), float(bool(textures[1])), float(bool(textures[2])),
-            float(bool(textures[3])), float(bool(textures[4])), float(bool(textures[5])), float(bool(textures[6]))
+            float(bool(textures[3])), float(bool(textures[4])), float(bool(textures[5])), float(bool(textures[6])),
+            float(pbr->packed_occlusion_enabled()), pbr->get_clearcoat_roughness()
         };
     } else if (const auto* npr = dynamic_cast<const NPRMaterial*>(&material)) {
         const std::array textures{

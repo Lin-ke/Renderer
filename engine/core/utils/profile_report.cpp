@@ -10,13 +10,14 @@ constexpr char report_header[] = R"PROFILE(<!doctype html>
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px system-ui,sans-serif}main{max-width:1500px;margin:auto;padding:32px}h1{font-size:30px;margin:0 0 8px}h2{font-size:21px}h3{font-size:16px}p{line-height:1.6}.muted,small{color:var(--muted)}nav{display:flex;gap:20px;margin:24px 0}a{color:var(--accent)}section{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:22px;margin:20px 0;scroll-margin-top:16px}.cards{display:flex;gap:14px;flex-wrap:wrap}.card{min-width:160px;background:var(--panel);border:1px solid var(--line);padding:16px;border-radius:10px}.card strong{display:block;font-size:24px;margin-top:7px}.controls{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin:16px 0}label{display:flex;gap:8px;align-items:center}input,select,button{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:5px;padding:7px}input[type=number]{width:115px}button{cursor:pointer}.scroll{overflow:auto;max-height:460px;border:1px solid var(--line);border-radius:6px}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}th,td{padding:9px 12px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}th{position:sticky;top:0;background:#202c3d;z-index:1}td.wrap{white-space:normal;min-width:190px}canvas{display:block;width:100%;touch-action:pan-y}.timeline{overflow:auto;max-height:420px;background:var(--bg);border:1px solid var(--line);border-radius:6px}.chart{width:100%;height:190px;display:block}.legend{display:flex;gap:18px;flex-wrap:wrap;margin:8px 0}.warning{color:#ffcd86}#event_detail{white-space:pre-wrap;min-height:24px}.life{min-width:180px}.life span{display:block;height:12px;background:var(--accent);border-radius:2px}.empty{color:var(--muted);padding:16px}details{margin:12px 0}summary{cursor:pointer}#metadata td{white-space:normal}svg text{font:11px system-ui;fill:var(--muted)}@media(max-width:700px){main{padding:14px}section{padding:14px}nav{gap:12px;flex-wrap:wrap}}
 </style></head><body><main>
 <h1 id="title">Renderer Profile</h1><p id="subtitle" class="muted"></p><div id="summary" class="cards"></div>
-<nav><a href="#cpu">CPU</a><a href="#gpu">GPU</a><a href="#memory">Memory</a><a href="#rdg">RenderGraph</a></nav>
+<nav><a href="#cpu">CPU</a><a href="#gpu">GPU</a><a id="pix_link" href="#pix" hidden>PIX counters</a><a href="#memory">Memory</a><a href="#rdg">RenderGraph</a></nav>
 <p id="dropped" class="warning"></p><details><summary>Capture metadata</summary><div id="metadata"></div></details>
 <section id="cpu"><h2>CPU timeline</h2><p class="muted">Wall-clock scopes, including waits. Nested and overlapping scopes contribute inclusive time; totals are not CPU utilization.</p>
 <p class="muted">Wheel: zoom at pointer · Shift + wheel or drag: pan · Double-click a scope: focus · Click: context · Keyboard: + / −, arrows, Home.</p>
 <div class="controls"><label>Thread <select id="thread"></select></label><label>Search <input id="search" type="search" aria-label="CPU scope name"></label><label>From (ms) <input id="from" type="number" min="0" step="0.001"></label><label>To (ms) <input id="to" type="number" min="0" step="0.001"></label><button id="cpu_zoom_in" aria-label="Zoom in CPU timeline">Zoom +</button><button id="cpu_zoom_out" aria-label="Zoom out CPU timeline">Zoom −</button><button id="cpu_pan_left" aria-label="Pan CPU timeline left">←</button><button id="cpu_pan_right" aria-label="Pan CPU timeline right">→</button><button id="reset">Reset range</button></div>
 <p id="cpu_status" class="muted"></p><div class="timeline"><canvas id="cpu_canvas" tabindex="0" style="touch-action:none;cursor:grab" aria-label="CPU scopes by thread"></canvas></div><p id="event_detail" class="muted"></p><h3>Scope ranking · visible range</h3><div id="cpu_table"></div></section>
 <section id="gpu"><h2>GPU frames &amp; passes</h2><p class="muted">GPU offsets are relative to each GPU frame. CPU and GPU clocks are not calibrated and use separate timelines. Statistics use all captured frames, including warmup. Wheel: zoom · Drag: pan · Double-click a Pass: focus.</p><div id="gpu_summary" class="cards"></div><div id="gpu_chart"></div><div class="controls"><label>GPU frame <select id="gpu_frame"></select></label><button id="gpu_statistics_frame">Show counters frame</button></div><p id="gpu_statistics_status" class="muted"></p><div class="controls"><label>From (ms) <input id="gpu_from" type="number" min="0" step="0.001"></label><label>To (ms) <input id="gpu_to" type="number" min="0" step="0.001"></label><button id="gpu_zoom_in" aria-label="Zoom in GPU timeline">Zoom +</button><button id="gpu_zoom_out" aria-label="Zoom out GPU timeline">Zoom −</button><button id="gpu_pan_left" aria-label="Pan GPU timeline left">←</button><button id="gpu_pan_right" aria-label="Pan GPU timeline right">→</button><button id="gpu_reset">Reset range</button></div><div class="timeline"><canvas id="gpu_canvas" tabindex="0" style="touch-action:none;cursor:grab" aria-label="GPU passes in selected frame"></canvas></div><div id="gpu_table"></div><h3>Pass ranking · all captured frames</h3><div id="gpu_ranking"></div></section>
+<section id="pix" hidden><h2>PIX hardware counters</h2><p id="pix_status" class="muted"></p><div id="pix_table"></div></section>
 <section id="memory"><h2>CPU memory &amp; GPU allocations</h2><p id="coverage" class="muted"></p><p class="muted">Samples are stage boundaries, not a continuous peak measurement. Cached, pending release, upload and readback are subsets of owned GPU bytes. External allocations and OS budgets are separate.</p><div id="memory_chart"></div><div id="memory_table"></div><div class="controls"><label>Allocation snapshot <select id="memory_sample"></select></label></div><p id="budget" class="muted"></p><div id="allocations"></div></section>
 <section id="rdg"><h2>RenderGraph</h2><div class="controls"><label>Graph frame <select id="graph_frame"></select></label></div><p class="muted">Dependencies refer to Pass IDs. Resource lifetimes use compiled execution indices; allocation IDs correlate with memory snapshots. Shared IDs indicate object pool reuse.</p><h3>Pass dependencies &amp; resource access</h3><div id="graph_passes"></div><h3>Resource lifetimes</h3><div id="graph_resources"></div></section>
 <p class="muted">Renderer Profile · self-contained offline capture</p></main>
@@ -536,6 +537,28 @@ table(
 const gpu_navigation = timeline_controls('gpu',
   () => gpu_frames[Number(by_id('gpu_frame').value)]?.gpu_ms || 0.001,
   () => gpu_hits, render_gpu);
+const pix = report.pix_gpu_capture;
+if (pix) {
+  by_id('pix_link').hidden = false;
+  by_id('pix').hidden = false;
+  const status = {
+    disabled: 'PIX hardware counter collection was disabled.',
+    no_frames: 'PIX sampling was skipped because the original run did not complete successfully.',
+    tool_not_found: 'PIX was not found. Install PIX or set RENDERER_PIX_TOOL to the native pixtool.exe.',
+    capture_failed: 'The separate PIX GPU capture failed.',
+    analysis_failed: 'PIX could not replay the capture. Check the native PIX installation, GPU plugin, and Windows Developer Mode.',
+    counters_unavailable: 'The PIX replay returned no supported hardware counter values for the RDG passes.',
+  };
+  by_id('pix_status').textContent = pix.status === 'available'
+    ? 'Single-frame PIX replay from a separate run with the same rendering options (frame ' + pix.frame_id + '). The GPU timings above are from the original run.'
+    : (status[pix.status] || 'PIX hardware counters are unavailable.');
+  if (pix.status === 'available') {
+    table('pix_table', ['Pass', 'ID', ...pix.columns], pix.passes.map(p => [
+      p.name, p.pass_id,
+      ...pix.columns.map(name => Number.isFinite(p.counters[name]) ? format(p.counters[name], 2) + '%' : absent),
+    ]));
+  }
+}
 const measured_frames = gpu_frames.map((f, i) =>
   (f.passes || []).some(p => p.pipeline_statistics?.available) ? i : -1).filter(i => i >= 0);
 by_id('gpu_statistics_frame').disabled = !measured_frames.length;

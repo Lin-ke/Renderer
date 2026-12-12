@@ -119,6 +119,7 @@ public:
     virtual std::vector<uint8_t> compile_shader(const char* source, const char* entry, const char* profile) = 0;
     virtual bool supports_direct_resource_indexing() const { return false; }
     virtual bool supports_int64_buffer_atomics() const { return false; }
+    virtual bool supports_typed_texture_store(RHIFormat format) const { return false; }
 
     // GPU Profiler factory – override to return a platform-specific implementation.
     virtual GPUProfilerRef create_gpu_profiler();

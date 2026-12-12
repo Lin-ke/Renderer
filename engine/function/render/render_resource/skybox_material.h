@@ -1,14 +1,12 @@
 #pragma once
 
 #include "engine/function/render/render_resource/material.h"
+#include "engine/function/render/render_resource/panorama_converter.h"
 #include "engine/function/render/render_resource/texture.h"
 #include "engine/function/render/render_resource/shader.h"
 #include "engine/function/asset/asset_macros.h"
 #include <cereal/access.hpp>
 #include <memory>
-
-// Forward declaration
-class PanoramaConverter;
 
 /**
  * @brief Skybox material for rendering environment cubemap
@@ -31,7 +29,7 @@ public:
     void set_panorama_texture(TextureRef texture);
     TextureRef get_panorama_texture() const;
     TextureRef get_cube_texture() const;
-    bool bake_cubemap();
+    bool bake_cubemap(const PanoramaConversion& conversion = {});
     
     // Ensure cube texture is up-to-date (called before rendering)
     // Returns true if cube texture is ready for rendering
@@ -60,7 +58,7 @@ protected:
     void load_asset_deps() override;
     void save_asset_deps() override;
     // Generate cube texture from panorama using GPU
-    void update_cube_texture();
+    void update_cube_texture(const PanoramaConversion& conversion = {});
 
     TextureRef environment_texture_;
     UID environment_texture_uid_;

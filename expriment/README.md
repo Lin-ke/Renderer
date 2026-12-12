@@ -1,5 +1,7 @@
 # Cluster 混合光栅与 VRS 渲染管线性能优化实验记录
 
+下文的命令和 Shader 入口对应各次实验的版本。当前版本在支持的设备上自动启用 Cluster、紧凑材质顶点和 Software VRS。当前采集参数见 [Profile 文档](../docs/profile.md#cluster-光栅采集)。
+
 本目录遵循 **“假设 (Hypothesis) - 实验 (Experiment) - 验证 (Verification) - 决策 (Decision)”** 的闭环流程，对 Sun Temple 场景在 **Cluster Hybrid Raster + Packed Material Vertices + Software VRS** 管线下的 GPU 耗时进行逐项拆解与实证优化。
 
 ## 实验环境与统一基准口径

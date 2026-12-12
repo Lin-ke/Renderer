@@ -117,11 +117,11 @@ bool RDGBuilder::compile() {
     // diagnosed without accidentally allocating a GPU resource.
     for (const auto& [id, output] : extracted_textures_) {
         auto* node = static_cast<RDGTextureNode*>(graph_->GetNode(id));
-        register_resource(node, node->texture_.get());
+        register_resource(node, node->imported_texture_.get());
     }
     for (const auto& [id, output] : extracted_buffers_) {
         auto* node = static_cast<RDGBufferNode*>(graph_->GetNode(id));
-        register_resource(node, physical_buffer(node->buffer_));
+        register_resource(node, physical_buffer(node->imported_buffer_));
     }
 
     for (size_t i = 0; i < count; ++i) {
@@ -135,7 +135,7 @@ bool RDGBuilder::compile() {
             data_dependencies[i].insert(found->second);
         }
         pass->for_each_texture([&](RDGTextureEdgeRef edge, RDGTextureNodeRef texture) {
-            auto& uses = register_resource(texture, texture->texture_.get());
+            auto& uses = register_resource(texture, texture->imported_texture_.get());
             texture_usages_[resource_key(texture)].push_back({pass, edge});
             const auto& info = texture->get_info();
             uint32_t mips = info.mip_levels ? info.mip_levels : info.extent.mip_size();
@@ -177,7 +177,7 @@ bool RDGBuilder::compile() {
             if (uses.imported && write) roots[i] = true;
         });
         pass->for_each_buffer([&](RDGBufferEdgeRef edge, RDGBufferNodeRef buffer) {
-            auto& uses = register_resource(buffer, physical_buffer(buffer->buffer_));
+            auto& uses = register_resource(buffer, physical_buffer(buffer->imported_buffer_));
             const auto key = resource_key(buffer);
             buffer_usages_[key].push_back({pass, edge});
             const auto& info = buffer->get_info();
@@ -186,7 +186,7 @@ bool RDGBuilder::compile() {
             }
             bool write = edge->as_shader_read_write || edge->is_output();
             bool read = edge->as_shader_read || edge->as_shader_read_write || edge->as_output_read_write || edge->as_buffer_read;
-            const auto offset = buffer->buffer_ ? buffer->buffer_->get_buffer_offset() : 0;
+            const auto offset = buffer->imported_buffer_ ? buffer->imported_buffer_->get_buffer_offset() : 0;
             uses.accesses.push_back({i, read, write, !write, offset + edge->offset,
                 offset + (edge->size ? uint64_t(edge->offset) + edge->size : info.size)});
             if (uses.imported && write) roots[i] = true;
@@ -196,7 +196,7 @@ bool RDGBuilder::compile() {
                 const auto state = edge->as_shader_read && edge->type == RESOURCE_TYPE_UNIFORM_BUFFER ?
                     RESOURCE_STATE_VERTEX_BUFFER : edge->state;
                 auto& states = buffer_barrier_states[after];
-                if (!buffer->buffer_) {
+                if (!buffer->imported_buffer_) {
                     states.clear();
                     pass->buffer_barriers_[after].emplace_back(edge, buffer);
                     return;

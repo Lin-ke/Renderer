@@ -181,7 +181,7 @@ TEST_CASE("Texture upload is ordered before the first parallel RDG frame", "[ren
 
     auto packet = renderer->make_render_packet(nullptr, nullptr, 0);
     packet.camera = RenderCamera{};
-    packet.depth_prepass = packet.pbr = packet.npr = packet.gpu_driven = packet.bloom.enabled = false;
+    packet.depth_prepass = packet.pbr = packet.npr = packet.bloom.enabled = false;
     packet.ui.reset();
     renderer->set_custom_rdg_build_func([&](RDGBuilder& graph, const RenderPacket&) {
         auto source = graph.create_texture("AssetTexture").import(uploaded->texture_, RESOURCE_STATE_SHADER_RESOURCE).finish();

@@ -17,6 +17,7 @@
 #include <vector>
 
 class RDGBuilder;
+class RDGExecution;
 
 enum RDGPassNodeType {
     RDG_PASS_NODE_TYPE_RENDER = 0,
@@ -37,12 +38,12 @@ enum RDGResourceNodeType {
 
 /**
  * @brief Context passed to the execution lambda of a pass.
- * Contains the command list for recording, the builder (for resolving resources),
+ * Contains the command list for recording, the execution (for resolving resources),
  * and the descriptor sets bound to the pass.
  */
 struct RDGPassContext {
     RHICommandListRef command;
-    RDGBuilder* builder;
+    RDGExecution* execution;
     std::array<RHIDescriptorSetRef, MAX_DESCRIPTOR_SETS> descriptors;
     uint32_t frame_slot = 0;
 
@@ -89,6 +90,7 @@ protected:
     bool is_imported_ = false; ///< True if the resource is external/imported, not created by RDG.
     bool is_exported_ = false;
     friend class RDGBuilder;
+    friend class RDGExecution;
 };
 using RDGResourceNodeRef = RDGResourceNode*;
 
@@ -107,19 +109,17 @@ public:
 
     const RHITextureInfo& get_info() { return info_; }
     
-    /**
-     * @brief Get the resolved RHI texture (only valid during pass execution)
-     */
-    RHITextureRef get_texture() const { return texture_; }
+    const RHITextureRef& get_imported_texture() const { return imported_texture_; }
 
 private:
     RHITextureInfo info_ = {};
     RHIResourceState init_state_ = RESOURCE_STATE_UNDEFINED;
 
-    RHITextureRef texture_; // The actual RHI resource, resolved during execution.
+    RHITextureRef imported_texture_;
 
     friend class RDGTextureBuilder;
     friend class RDGBuilder;
+    friend class RDGExecution;
 };
 using RDGTextureNodeRef = RDGTextureNode*;
 
@@ -140,14 +140,16 @@ private:
     RHIBufferInfo info_ = {};
     RHIResourceState init_state_ = RESOURCE_STATE_UNDEFINED;
 
-    RHIBufferRef buffer_; // The actual RHI resource, resolved during execution.
+    RHIBufferRef imported_buffer_;
 
     friend class RDGBufferBuilder;
     friend class RDGBuilder;
+    friend class RDGExecution;
 };
 using RDGBufferNodeRef = RDGBufferNode*;
 
 // Pass Nodes
+enum class RDGAsyncComputePolicy { AllowOverlap, RequireRenderInput };
 
 /**
  * @brief Base class for Pass Nodes.
@@ -181,6 +183,7 @@ protected:
     bool is_culled_ = false;
     bool has_side_effects_ = false;
     bool async_compute_ = false;
+    RDGAsyncComputePolicy async_compute_policy_ = RDGAsyncComputePolicy::AllowOverlap;
     uint32_t execution_index_ = UINT32_MAX;
     std::vector<RDGPassNode*> dependencies_;
     friend class RDGComputePassBuilder;
@@ -188,11 +191,8 @@ protected:
     RHIRootSignatureRef root_signature_;
     std::array<RHIDescriptorSetRef, MAX_DESCRIPTOR_SETS> descriptor_sets_;
 
-    // Transient resources managed by the pass for its duration
-    std::vector<RHITextureViewRef> pooled_views_;
-    std::vector<std::pair<RHIDescriptorSetRef, uint32_t>> pooled_descriptor_sets_;
-
     friend class RDGBuilder;
+    friend class RDGExecution;
 };
 using RDGPassNodeRef = RDGPassNode*;
 
@@ -218,6 +218,7 @@ private:
 
     friend class RDGRenderPassBuilder;
     friend class RDGBuilder;
+    friend class RDGExecution;
 };
 using RDGRenderPassNodeRef = RDGRenderPassNode*;
 
@@ -236,6 +237,7 @@ private:
 
     friend class RDGComputePassBuilder;
     friend class RDGBuilder;
+    friend class RDGExecution;
 };
 using RDGComputePassNodeRef = RDGComputePassNode*;
 
@@ -254,6 +256,7 @@ private:
 
     friend class RDGRayTracingPassBuilder;
     friend class RDGBuilder;
+    friend class RDGExecution;
 };
 using RDGRayTracingPassNodeRef = RDGRayTracingPassNode*;
 
@@ -269,6 +272,7 @@ public:
 private:
     friend class RDGPresentPassBuilder;
     friend class RDGBuilder;
+    friend class RDGExecution;
 };
 using RDGPresentPassNodeRef = RDGPresentPassNode*;
 
@@ -287,5 +291,6 @@ private:
 
     friend class RDGCopyPassBuilder;
     friend class RDGBuilder;
+    friend class RDGExecution;
 };
 using RDGCopyPassNodeRef = RDGCopyPassNode*;

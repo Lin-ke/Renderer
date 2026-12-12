@@ -74,8 +74,9 @@ public:
      * @param view_projection If provided, keep only meshes whose bounds overlap the view frustum
      */
     void collect_draw_batch(std::vector<render::DrawBatch>& batches, const Mat4* view_projection = nullptr,
-        bool cluster_geometry = false);
+        bool cluster_geometry = false, bool pvs_geometry = false);
     static bool is_visible(const render::DrawBatch& batch, const Mat4& view_projection);
+    static bool is_visible(const BoundingBox& bounds, const Mat4& model_to_clip);
 
     /**
      * @brief Collect ray tracing acceleration structure instances

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/function/render/rhi/rhi.h"
+#include "engine/function/render/graph/rdg_pool.h"
 #include "engine/core/dependency_graph/dependency_graph.h"
 // #include "engine/function/render/render_pass/render_pass.h" //####TODO####
 
@@ -14,18 +15,37 @@
 #include "engine/function/render/render_pass/skybox_pass.h"
 #include "engine/function/render/render_pass/editor_ui_pass.h"
 #include "engine/function/render/render_pass/deferred_lighting_pass.h"
+#include "engine/function/render/render_pass/environment_lighting.h"
 #include "engine/function/render/render_pass/bloom_pass.h"
-#include "engine/function/render/render_pass/gpu_driven_pass.h"
 #include "engine/function/render/render_pass/gpu_cluster_pass.h"
+#include "engine/function/render/render_pass/temporal_aa_pass.h"
 // #include "engine/function/render/render_system/render_surface_cache_manager.h"
 #include <imgui.h>
 
 // Forward declarations
 class RDGBuilder;
+struct RDGQueueCommands;
+class RDGExecution;
 class ThreadPool;
+namespace render {
+class ShadowMapRasterizer;
+class DirectionalShadowFallbackCache;
+class AreaShadowCache;
+class HDRDisplayPass;
+class TransmissionPass;
+class ReflectionProbeCache;
+struct TransmissionFrame;
+struct AreaShadowFrame;
+struct DirectionalShadowFallbackFrame;
+struct ReflectionProbeFrame;
+}
 #include "engine/core/utils/profile_session.h"
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <memory>
+#include <map>
+#include <string_view>
 #include <deque>
 
 //####TODO####: Move to config
@@ -42,12 +62,23 @@ struct RenderCamera {
     float far_plane;
 };
 
+struct RenderTemporalAA {
+    RenderCamera unjittered_camera;
+    Mat4 previous_view_projection;
+    Vec2 jitter;
+    float sharpen_strength = 0.45f;
+    bool reset = true;
+};
+
 struct RenderLights {
     Vec3 direction{0.0f, -1.0f, 0.0f};
     Vec3 color{1.0f, 1.0f, 1.0f};
     float intensity = 1.0f;
+    bool cast_shadow = false;
     std::vector<render::ShaderLightData> additional;
 };
+
+namespace render { class PrecomputedVisibility; }
 
 // Game-thread snapshot consumed by the render thread.
 struct RenderPacket {
@@ -57,16 +88,24 @@ struct RenderPacket {
     std::vector<render::DrawBatch> instances;
     RenderLights lights;
     std::vector<render::SkyboxDrawData> skyboxes;
+    std::optional<render::FilteredEnvironment> environment;
+    std::optional<float> display_exposure_ev;
+    bool supersampling = false;
+    std::optional<RenderTemporalAA> temporal_aa;
+    float diffuse_bounce_strength = 0.0f;
+    bool cluster_directional_shadows = false;
+    bool virtual_directional_shadows = false;
+    float ambient_occlusion_strength = 0.0f;
+    render::AmbientOcclusionMode ambient_occlusion_mode = render::AmbientOcclusionMode::Graphics;
+    float distant_normal_filter = 0.0f;
+    bool area_shadows = false;
+    bool transmission_sky_reflections = false;
+    std::vector<Vec3> reflection_probes;
     std::shared_ptr<ImDrawData> ui;
     bool depth_prepass = true;
     bool pbr = true;
     bool npr = true;
-    bool gpu_driven = false;
-    bool gpu_driven_gbuffer = false;
-    bool gpu_hi_z = false;
-    bool gpu_clusters = false;
     render::GpuClusterRasterOptions cluster_raster_options;
-    bool gpu_driven_debug_colors = true;
     bool wireframe = false;
     bool visualize_depth = false;
     bool visualize_graph = false;
@@ -98,8 +137,12 @@ public:
         uint64_t frame_id;
         size_t visible_batches;
         uint64_t profile_operation_id = 0, profile_generation = 0, profile_queued_at = 0;
-        std::shared_ptr<render::GpuSceneFrame> gpu_scene;
         std::shared_ptr<render::GpuClusterFrame> cluster_scene;
+        std::shared_ptr<render::TransmissionFrame> transmission;
+        std::shared_ptr<const render::AreaShadowFrame> area_shadow;
+        std::shared_ptr<const render::ReflectionProbeFrame> reflection_probes;
+        std::shared_ptr<render::TemporalAAFrame> temporal_aa;
+        std::shared_ptr<const render::DirectionalShadowFallbackFrame> directional_shadow_fallback;
     };
 
     struct FrameStats {
@@ -108,21 +151,48 @@ public:
         uint64_t frame_id = UINT64_MAX;
         uint64_t completed_ticks = 0;
         float device_ms = 0;
+        bool gpu_timing_valid = false;
     };
 
     RenderPacket make_render_packet(Scene* scene, CameraComponent* camera, uint64_t frame_id);
     std::optional<CompiledFrame> build_frame(const RenderPacket& packet);
     bool execute_frame(CompiledFrame frame);
-    bool submit_async_frame(RDGBuilder& graph, uint32_t frame_slot);
-    void replay_command_batches(std::span<const RHICommandListRef> batches, std::span<const RHICommandContextRef> contexts);
+    bool submit_async_frame(std::span<const RDGQueueCommands> steps, uint32_t frame_slot);
+    void replay_command_batches(std::span<const RHICommandListRef> batches, std::span<const RHICommandContextRef> contexts,
+        bool begin_frame = true, bool end_frame = true);
     bool supports_cluster_raster() const { return gpu_cluster_pass_ && gpu_cluster_pass_->supports_shading(); }
     bool tick(const RenderPacket& packet);
     FrameStats get_frame_stats() const;
     std::vector<FrameStats> take_profile_frame_stats();
+    void begin_frame_measurement(uint64_t first_frame, uint32_t count);
+    std::vector<FrameStats> end_frame_measurement();
+    // Register a main-thread setting owned by the renderer or a longer-lived object.
+    bool register_comparison_toggle(std::string name, bool& setting);
+    bool* find_comparison_toggle(std::string_view name) const;
+    void reset_temporal_aa_history() { temporal_history_.frame_id = UINT64_MAX; }
     void wait_for_gpu();
     // Capture the completed frame, even after the swapchain has advanced.
     bool capture_frame(std::vector<uint8_t>& rgba, Extent2D& extent);
     void set_show_ui(bool show) { show_ui_ = show; }
+    void set_directional_shadows(bool enable) { directional_shadows_ = enable; }
+    void set_cluster_directional_shadows(bool enable) { cluster_directional_shadows_ = enable; }
+    void set_virtual_directional_shadows(bool enable) { virtual_directional_shadows_ = enable; }
+    void set_precomputed_visibility(std::shared_ptr<const render::PrecomputedVisibility> data) {
+        precomputed_visibility_ = std::move(data);
+    }
+    size_t last_pvs_rejected() const { return last_pvs_rejected_; }
+    void set_area_shadows(bool enable) { area_shadows_enabled_ = enable; }
+    void set_transmission_reflection_probes(std::span<const Vec3> positions, bool use_environment = true);
+    void set_environment_lighting(bool enable) { environment_lighting_enabled_ = enable; }
+    void set_display_exposure(float exposure_ev) { display_exposure_ev_ = exposure_ev; }
+    void set_supersampling(bool enable) { supersampling_ = enable; }
+    void set_temporal_aa(bool enable) { temporal_aa_enabled_ = enable; }
+    bool temporal_aa_ready() const { return temporal_aa_pass_ && temporal_aa_pass_->is_ready(); }
+    void set_temporal_aa_sharpening(float strength) { temporal_aa_sharpening_ = std::clamp(strength, 0.0f, 1.0f); }
+    void set_diffuse_bounce_strength(float strength) { diffuse_bounce_strength_ = strength; }
+    void set_ambient_occlusion_strength(float strength) { ambient_occlusion_strength_ = std::clamp(strength, 0.0f, 1.0f); }
+    void set_ambient_occlusion_mode(render::AmbientOcclusionMode mode) { ambient_occlusion_mode_ = mode; }
+    void set_distant_normal_filter(float strength) { distant_normal_filter_ = std::clamp(strength, 0.0f, 1.0f); }
 
     /**
      * @brief Set a custom RDG build function for testing
@@ -220,13 +290,21 @@ public:
     bool enable_depth_prepass_ = true;
     bool enable_pbr_pass_ = true;
     bool enable_npr_pass_ = true;
-    bool enable_gpu_driven_ = false;
-    bool enable_gpu_driven_gbuffer_ = false;
-    bool enable_gpu_hi_z_ = false;
-    bool enable_gpu_clusters_ = false;
     render::GpuClusterRasterOptions cluster_raster_options_;
-    bool gpu_driven_debug_colors_ = true;
     bool enable_skybox_pass_ = true;
+    bool directional_shadows_ = false;
+    bool cluster_directional_shadows_ = false;
+    bool virtual_directional_shadows_ = false;
+    bool environment_lighting_enabled_ = false;
+    std::optional<float> display_exposure_ev_;
+    bool supersampling_ = false;
+    bool temporal_aa_enabled_ = false;
+    float temporal_aa_sharpening_ = 0.25f;
+    bool hdr_sharpening_enabled_ = true;
+    float diffuse_bounce_strength_ = 0.0f;
+    float ambient_occlusion_strength_ = 0.0f;
+    render::AmbientOcclusionMode ambient_occlusion_mode_ = render::AmbientOcclusionMode::Graphics;
+    float distant_normal_filter_ = 0.0f;
     bool enable_depth_visualize_ = true;
     render::BloomSettings bloom_settings_;
 
@@ -235,6 +313,28 @@ public:
 private:
 
     void create_fallback_resources();
+    void prepare_temporal_camera(RenderPacket& packet, const Scene* scene, const CameraComponent* camera);
+
+    struct TemporalDraw {
+        uint32_t object_id;
+        RHIBufferRef positions;
+        RHIBufferRef indices;
+        uint32_t index_count;
+        uint32_t index_offset;
+        Mat4 model;
+        bool operator==(const TemporalDraw&) const = default;
+    };
+    struct TemporalHistory {
+        const Scene* scene = nullptr;
+        const CameraComponent* camera = nullptr;
+        uint64_t frame_id = UINT64_MAX;
+        RenderCamera view;
+        std::vector<TemporalDraw> draws;
+        size_t jitter_phase = 0;
+    };
+    std::unique_ptr<render::TemporalAAPass> temporal_aa_pass_;
+    std::vector<Vec2> temporal_jitter_;
+    TemporalHistory temporal_history_;
 
     void* native_window_handle_ = nullptr;
     DefaultRenderResource fallback_resources_ = {};
@@ -246,13 +346,21 @@ private:
     RHISwapchainRef swapchain_;
     RHITextureInfo back_buffer_info_ = {};
     uint32_t next_frame_slot_ = 0;
+    RDGResourcePool rdg_resource_pool_;
+    uint64_t next_resource_serial_ = 1;
+    std::optional<uint64_t> completed_resource_serial_;
     mutable std::mutex frame_stats_mutex_;
     FrameStats frame_stats_;
     std::vector<FrameStats> profile_frame_stats_;
+    uint64_t measurement_first_frame_ = 0;
+    uint32_t measurement_frame_count_ = 0;
+    std::vector<FrameStats> measured_frames_;
+    std::map<std::string, bool*, std::less<>> comparison_toggles_;
     struct PendingFrame {
         FrameStats stats;
         RHIFenceRef fence;
         uint64_t profile_generation = 0;
+        uint64_t resource_serial = 0;
     };
     std::deque<PendingFrame> pending_gpu_frames_;
     RHITextureRef depth_texture_;
@@ -314,9 +422,20 @@ public:
     std::shared_ptr<render::SkyboxPass> skybox_pass_;
     std::shared_ptr<render::ForwardPass> forward_pass_;
     std::shared_ptr<render::DepthPrePass> depth_prepass_;
+    std::shared_ptr<render::ShadowMapRasterizer> shadow_rasterizer_;
+    std::unique_ptr<render::DirectionalShadowFallbackCache> directional_shadow_fallback_cache_;
+    std::shared_ptr<render::AreaShadowCache> area_shadow_cache_;
+    bool area_shadows_enabled_ = false;
+    std::shared_ptr<const render::PrecomputedVisibility> precomputed_visibility_;
+    size_t last_pvs_rejected_ = 0;
+    bool transmission_sky_reflections_ = false;
+    std::vector<Vec3> reflection_probes_;
+    std::shared_ptr<render::ReflectionProbeCache> reflection_probe_cache_;
+    render::EnvironmentLighting environment_lighting_;
+    std::shared_ptr<render::HDRDisplayPass> hdr_display_pass_;
+    std::shared_ptr<render::TransmissionPass> transmission_pass_;
     std::shared_ptr<render::EditorUIPass> editor_ui_pass_;
     std::shared_ptr<render::BloomPass> bloom_pass_;
-    std::shared_ptr<render::GpuDrivenPass> gpu_driven_pass_;
     std::shared_ptr<render::GpuClusterPass> gpu_cluster_pass_;
     
     // Depth buffer visualization

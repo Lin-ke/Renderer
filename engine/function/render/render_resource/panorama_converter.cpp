@@ -1,5 +1,6 @@
 #include "engine/function/render/render_resource/panorama_converter.h"
 #include "engine/main/engine_context.h"
+#include "engine/function/render/rhi/rhi_command_list.h"
 #include "engine/function/render/render_resource/shader_utils.h"
 #include "engine/function/render/render_system/render_system.h"
 #include "engine/core/log/Log.h"
@@ -11,7 +12,10 @@ DEFINE_LOG_TAG(LogPanoramaConverter, "PanoramaConverter");
 struct PushConstants {
     uint32_t face_index;
     uint32_t resolution;
-    float padding[2];
+    uint32_t layout;
+    float sun_radiance_limit;
+    float sun_direction[3];
+    float sun_cone_cosine;
 };
 
 PanoramaConverter::PanoramaConverter() = default;
@@ -60,7 +64,7 @@ bool PanoramaConverter::init() {
     sampler_info.min_filter = FILTER_TYPE_LINEAR;
     sampler_info.mag_filter = FILTER_TYPE_LINEAR;
     sampler_info.mipmap_mode = MIPMAP_MODE_LINEAR;
-    sampler_info.address_mode_u = ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampler_info.address_mode_u = ADDRESS_MODE_REPEAT;
     sampler_info.address_mode_v = ADDRESS_MODE_CLAMP_TO_EDGE;
     sampler_info.address_mode_w = ADDRESS_MODE_CLAMP_TO_EDGE;
     panorama_sampler_ = backend->create_sampler(sampler_info);
@@ -139,7 +143,7 @@ bool PanoramaConverter::create_pipeline() {
     return true;
 }
 
-TextureRef PanoramaConverter::convert(TextureRef panorama, uint32_t resolution) {
+TextureRef PanoramaConverter::convert(TextureRef panorama, uint32_t resolution, const PanoramaConversion& conversion) {
     if (!initialized_ || !panorama) {
         return nullptr;
     }
@@ -212,7 +216,9 @@ TextureRef PanoramaConverter::convert(TextureRef panorama, uint32_t resolution) 
         descriptor_set_->write_texture(0, cubemap_texture, RESOURCE_TYPE_RW_TEXTURE, 0);
         
         // Set the conversion parameters
-        PushConstants pc = { face, resolution, {0, 0} };
+        const auto& sun = conversion.sun_direction;
+        const PushConstants pc = {face, resolution, static_cast<uint32_t>(conversion.layout),
+            conversion.sun_radiance_limit, {sun.x, sun.y, sun.z}, conversion.sun_cone_cosine};
         if (params_buffers_.size() > face && params_buffers_[face]) {
             void* mapped = params_buffers_[face]->map();
             if (mapped) {

@@ -18,7 +18,8 @@ struct ClusterMaterialInstance {
     float4 inverse_model_z;
     uint material_index;
     float tangent_sign;
-    uint2 padding;
+    uint shadow_flags;
+    uint padding;
 };
 
 uint instance_material_index(ClusterMaterialInstance item) {
@@ -37,7 +38,6 @@ float3 transform_world_normal(ClusterMaterialInstance item, float3 normal) {
 }
 
 SamplerState material_sampler : register(s0);
-StructuredBuffer<ClusterMaterialVertex> material_vertices : register(t25);
 StructuredBuffer<ClusterMaterialInstance> material_instances : register(t26);
 StructuredBuffer<GpuMaterial> cluster_materials : register(t27);
 StructuredBuffer<PackedClusterMaterialVertex> packed_material_vertices : register(t32);
@@ -47,8 +47,7 @@ float3 unpack_snorm10(uint value) {
     return float3(components) * (1.0 / 511.0);
 }
 
-ClusterMaterialVertex load_material_vertex(uint vertex, bool packed) {
-    if (!packed) return material_vertices[vertex];
+ClusterMaterialVertex load_material_vertex(uint vertex) {
     const PackedClusterMaterialVertex source = packed_material_vertices[vertex];
     ClusterMaterialVertex result;
     result.normal = unpack_snorm10(source.normal);
